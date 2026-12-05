@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>FBX Animator</title>
+<style>
+  :root {
+    --bg: #15171b; --panel: #1d2026; --panel-2: #262a32; --line: #353a45;
+    --text: #e7e9ee; --dim: #9aa1ae; --accent: #6db3f2; --key: #f0b64a; --bad: #ef6b6b; --ok: #6fcf97;
+    --ax-x: #ef6b6b; --ax-y: #6fcf97; --ax-z: #6db3f2;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  body { display: grid; grid-template-rows: auto minmax(0, 1fr) 42dvh; height: 100dvh; padding-top: env(safe-area-inset-top, 0); }
+  header { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header strong { font-size: 15px; letter-spacing: .2px; }
+  #status { flex: 1; min-width: 0; font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); flex: none; }
+  .dot.on { background: var(--ok); }
+  button { font: inherit; font-size: 13px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px; padding: 7px 11px; min-height: 36px; }
+  button:active { background: #30353f; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.primary { background: var(--accent); color: #0d1620; border-color: var(--accent); font-weight: 600; }
+  #view { position: relative; min-height: 0; }
+  #c { width: 100%; height: 100%; display: block; touch-action: none; }
+  #toast { position: absolute; left: 10px; right: 10px; bottom: 10px; padding: 8px 12px; background: rgba(20,22,27,.94); border: 1px solid var(--line); border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; }
+  #toast.show { opacity: 1; }
+  #sheet { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom, 0); }
+  #tabs { display: flex; border-bottom: 1px solid var(--line); }
+  #tabs button { flex: 1; border: 0; border-radius: 0; background: transparent; color: var(--dim); min-height: 40px; border-bottom: 2px solid transparent; }
+  #tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+  .pane { display: none; flex: 1; overflow-y: auto; padding: 10px; min-height: 0; }
+  .pane.on { display: block; }
+  .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+  .seg { display: flex; margin-bottom: 8px; }
+  .seg button { flex: 1; border-radius: 0; margin-left: -1px; }
+  .seg button:first-child { border-radius: 7px 0 0 7px; margin-left: 0; }
+  .seg button:last-child { border-radius: 0 7px 7px 0; }
+  .seg button.on { background: var(--accent); color: #0d1620; border-color: var(--accent); font-weight: 600; }
+  .fieldgroup { display: grid; grid-template-columns: 74px repeat(3, 1fr); gap: 6px; align-items: center; margin-bottom: 6px; }
+  .fieldgroup span { font-size: 12px; color: var(--dim); }
+  input[type=number], input[type=text], input[type=password], select {
+    width: 100%; font: inherit; font-size: 14px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 6px; min-height: 36px; font-variant-numeric: tabular-nums;
+  }
+  input[data-ax="0"] { border-left: 3px solid var(--ax-x); }
+  input[data-ax="1"] { border-left: 3px solid var(--ax-y); }
+  input[data-ax="2"] { border-left: 3px solid var(--ax-z); }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  label.chk { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--dim); margin-bottom: 8px; }
+  #tree details { margin-left: 12px; }
+  #tree > details, #tree > .leaf { margin-left: 0; }
+  #tree summary { list-style: none; cursor: pointer; }
+  #tree summary::-webkit-details-marker { display: none; }
+  .lbl { display: flex; align-items: center; gap: 6px; padding: 7px 6px; border-left: 3px solid transparent; font-size: 13px; }
+  .lbl.sel { background: var(--panel-2); border-left-color: var(--accent); }
+  .leaf { margin-left: 12px; }
+  .tag { font-size: 11px; color: var(--dim); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
+  .tag.warn { color: var(--key); border-color: var(--key); }
+  .tag.good { color: var(--ok); border-color: var(--ok); }
+  .empty { color: var(--dim); font-size: 13px; margin: 6px 0; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .chips button { padding: 3px 9px; min-height: 30px; color: var(--key); border-color: var(--key); background: transparent; }
+  #log { font-size: 12px; color: var(--dim); white-space: pre-wrap; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .hint { font-size: 12px; color: var(--dim); margin: 0 0 8px; }
+  .libcat { display: flex; align-items: center; gap: 8px; padding: 8px 4px; font-size: 14px; text-transform: capitalize; border-bottom: 1px solid var(--line); }
+  .libcat button { padding: 3px 10px; min-height: 30px; }
+  .item { display: flex; align-items: center; gap: 8px; padding: 5px 4px 5px 12px; font-size: 13px; }
+  .item .nm { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .item .sz { color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .item button { padding: 3px 10px; min-height: 32px; }
+  button:disabled { opacity: .5; }
+  @media (prefers-reduced-motion: reduce) { #toast { transition: none; } }
+</style>
+<script type="importmap">
+{ "imports": { "three": "./lib/three/build/three.module.js", "three/addons/": "./lib/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<header>
+  <span id="dot" class="dot"></span>
+  <strong>FBX Animator</strong>
+  <span id="status">No scene loaded</span>
+  <button id="loadbtn" class="primary">Open zip</button>
+  <button id="exportbtn">Export</button>
+  <input id="zipin" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
+</header>
+
+<main id="view"><canvas id="c"></canvas><div id="toast" role="status"></div></main>
+
+<section id="sheet">
+  <nav id="tabs">
+    <button data-tab="lib" class="on">Library</button>
+    <button data-tab="scene">Scene</button>
+    <button data-tab="pose">Pose</button>
+    <button data-tab="anim">Animate</button>
+    <button data-tab="link">Link</button>
+  </nav>
+
+  <div class="pane on" id="p-lib">
+    <input id="libq" type="text" placeholder="Search assets" autocomplete="off" style="margin-bottom:8px">
+    <div id="libmsg"></div>
+    <div id="lib"></div>
+  </div>
+
+  <div class="pane" id="p-scene">
+    <div class="row">
+      <button id="autorig">Auto-rig selected character</button>
+      <label class="chk" style="margin:0"><input type="checkbox" id="skel" checked> Show bones</label>
+    </div>
+    <p class="hint">Tap a mesh in the viewport or a name below. Unrigged T-pose characters get the 25-bone humanoid skeleton.</p>
+    <div id="tree"></div>
+  </div>
+
+  <div class="pane" id="p-pose">
+    <div class="row"><strong id="selname">Nothing selected</strong></div>
+    <div class="seg" id="modes">
+      <button data-mode="translate" class="on">Position</button>
+      <button data-mode="rotate">Rotation</button>
+      <button data-mode="scale">Scale</button>
+    </div>
+    <div class="seg" id="spaces">
+      <button data-space="local" class="on">Local axes</button>
+      <button data-space="world">World axes</button>
+    </div>
+    <div id="fields"></div>
+    <div class="row"><button id="resetnode">Reset to rest pose</button></div>
+  </div>
+
+  <div class="pane" id="p-anim">
+    <div class="row">
+      <select id="clip" style="flex:1"></select>
+      <input id="newclip" type="text" placeholder="New clip name" style="flex:1">
+      <button id="addclip">Add clip</button>
+    </div>
+    <div class="fieldgroup" style="grid-template-columns:74px 1fr 40px 1fr">
+      <span>Length (s)</span><input id="dur" type="number" min="0.1" step="0.1" value="2">
+      <span>FPS</span><input id="fps" type="number" min="1" step="1" value="30">
+    </div>
+    <label class="chk"><input type="checkbox" id="loop" checked> Loop</label>
+    <input id="time" type="range" min="0" max="2" step="0.01" value="0" aria-label="Time">
+    <div class="row" style="justify-content:space-between;margin-top:6px">
+      <button id="play" class="primary">Play</button>
+      <span id="timeval" style="font-variant-numeric:tabular-nums;color:var(--dim)">0.00 s</span>
+    </div>
+    <p class="hint">Pose the selected node, then set a key at the current time.</p>
+    <div class="row">
+      <button data-key="p">Key position</button>
+      <button data-key="q">Key rotation</button>
+      <button data-key="s">Key scale</button>
+      <button data-key="pqs">Key all</button>
+    </div>
+    <div id="keys" class="chips"></div>
+    <div class="row"><button id="delkey">Delete key at this time</button></div>
+  </div>
+
+  <div class="pane" id="p-link">
+    <p class="hint">Connect to your relay so Claude can drive this scene. Use wss:// for an online relay.</p>
+    <div class="row"><input id="url" type="text" placeholder="wss://your-relay.example.com" autocapitalize="off" autocomplete="off"></div>
+    <div class="row"><input id="token" type="password" placeholder="Relay token" autocomplete="off"></div>
+    <div class="row">
+      <button id="connect" class="primary">Connect</button>
+      <button id="disconnect">Disconnect</button>
+      <span id="linkstate" style="color:var(--dim);font-size:13px">Not connected</span>
+    </div>
+    <div id="log"></div>
+  </div>
+</section>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
