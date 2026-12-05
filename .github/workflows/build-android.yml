@@ -89,10 +89,52 @@ jobs:
         id: debug
         run: ./gradlew assembleDebug --stacktrace --no-daemon
 
+      # Optional release signing. If the ANDROID_KEYSTORE_BASE64 secret is not set,
+      # the release APK is built unsigned exactly as before.
+      - name: Prepare release signing (if configured)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No signing keystore configured: release APK will be UNSIGNED."
+            exit 0
+          fi
+          for v in KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set but the secret for $v is missing."
+              exit 1
+            fi
+          done
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "Release signing is ENABLED (keystore decoded to a temporary file)."
+
       - name: Build release APK
         id: release
         if: ${{ !cancelled() }}
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace --no-daemon
+
+      - name: Verify release APK signature
+        if: ${{ steps.signing.outputs.signed == 'true' && steps.release.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          apk="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$apk"
+
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Report generated APKs
         if: always()
@@ -103,6 +145,10 @@ jobs:
               echo "- \`$f\` ($(du -h "$f" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
             fi
           done
+          if ls app/build/outputs/apk/release/*.apk >/dev/null 2>&1 && ! ls app/build/outputs/apk/release/*unsigned*.apk >/dev/null 2>&1; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> The release APK is **signed** with your release key." >> "$GITHUB_STEP_SUMMARY"
+          fi
           if ls app/build/outputs/apk/release/*unsigned*.apk >/dev/null 2>&1; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "> The release APK is **UNSIGNED** (no signing config). Sign it before distributing; Android will not install an unsigned APK as-is." >> "$GITHUB_STEP_SUMMARY"
@@ -118,7 +164,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      - name: Upload release APK (unsigned)
+      - name: Upload release APK
         if: always()
         uses: actions/upload-artifact@v4
         with:

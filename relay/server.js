@@ -129,6 +129,37 @@ function buildServer() {
   tool('stop', 'Stop playback.', {});
   tool('reset_pose', 'Return every node to its rest pose.', {});
 
+  // One approval, many commands: Claude's app asks you to approve every tool call, so a walk cycle
+  // of ~100 set_keyframe calls is impractical. batch runs them all in order inside a single call.
+  const BATCHABLE = new Set([
+    'list_library', 'add_assets', 'remove_asset', 'get_hierarchy', 'get_mesh_info', 'suggest_rig', 'auto_rig',
+    'create_armature', 'list_animations', 'apply_clip', 'set_morph', 'reset_pose', 'set_transform', 'set_keyframe',
+    'clear_keyframes', 'set_clip', 'list_clips', 'seek', 'play', 'stop',
+  ]);
+  server.tool('batch',
+    'Run many commands in order in ONE call, so the user only has to approve once. Use this for animation work: for example set_clip followed by 100 set_keyframe commands. Each item is {tool, args} where tool is any app tool name except get_screenshot (call get_screenshot separately to check the result) and args is exactly what that tool takes. Stops at the first error unless stop_on_error is false. Returns a short per-command status; set return_results to true to get each command\'s full result.',
+    {
+      commands: z.array(z.object({ tool: z.string(), args: z.record(z.any()).optional() })).min(1).max(300),
+      stop_on_error: z.boolean().optional().describe('Default true'),
+      return_results: z.boolean().optional().describe('Include each command\'s full result (default false)'),
+    },
+    async ({ commands, stop_on_error = true, return_results = false }) => {
+      const bad = commands.find((c) => !BATCHABLE.has(c.tool));
+      if (bad) return fail(new Error(`"${bad.tool}" cannot be used in batch. Allowed: ${[...BATCHABLE].join(', ')}. Call get_screenshot separately.`));
+      const results = []; let failed = 0;
+      for (const [i, c] of commands.entries()) {
+        try {
+          const r = await call(c.tool, c.args || {}, SLOW.has(c.tool) ? 240000 : 60000);
+          results.push(return_results ? { i, tool: c.tool, ok: true, result: r } : { i, tool: c.tool, ok: true });
+        } catch (e) {
+          failed++; results.push({ i, tool: c.tool, ok: false, error: e.message });
+          if (stop_on_error) break;
+        }
+      }
+      const out = { ran: results.length, of: commands.length, failed, results };
+      return failed ? { isError: true, content: [{ type: 'text', text: JSON.stringify(out) }] } : text(out);
+    });
+
   server.tool('get_screenshot',
     'Render the scene from a fixed camera and return it as an image so you can check rig placement or a pose. Front shows character left on the right of the image.',
     { view: z.enum(['front', 'side', 'back', 'top', 'persp']).optional(), object: z.string().optional().describe('Frame this object only'), grid: z.boolean().optional() },

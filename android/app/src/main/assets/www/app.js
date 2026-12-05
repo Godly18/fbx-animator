@@ -796,9 +796,12 @@ function openSocket() {
 }
 $('#connect').addEventListener('click', () => {
   wanted = true; try { localStorage.setItem('link', JSON.stringify({ url: $('#url').value, tok: $('#token').value })); } catch {}
+  keepAlive(true);
   openSocket();
 });
-$('#disconnect').addEventListener('click', () => { wanted = false; if (ws) ws.close(); });
+$('#disconnect').addEventListener('click', () => { wanted = false; if (ws) ws.close(); keepAlive(false); });
+// Android shell: keep the app running in the background while linked (foreground service). No-op elsewhere.
+function keepAlive(on) { try { if (window.Android && window.Android.setKeepAlive) window.Android.setKeepAlive(on); } catch {} }
 try { const s = JSON.parse(localStorage.getItem('link') || 'null'); if (s) { $('#url').value = s.url || ''; $('#token').value = s.tok || ''; } } catch {}
 
 /* ------------------------------------------------------------------ shell wiring */

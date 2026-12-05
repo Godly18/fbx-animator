@@ -50,17 +50,35 @@ The workflow in `.github/workflows/build-android.yml` downloads three.js 0.170.0
 1. Actions → click the finished run (green tick).
 2. Scroll to **Artifacts** at the bottom of the run page.
 3. Download `fbx-animator-debug-apk` (contains `app-debug.apk`) and unzip it. Copy the APK to your phone and install it (allow "install unknown apps"). This is the one to use for testing.
-4. Download `fbx-animator-release-apk` for the release build. It contains `app-release-unsigned.apk`. **This APK is unsigned** and Android will not install it until it is signed; no signing keys are stored in this repo. Use the debug APK unless you have set up your own signing.
+4. Download `fbx-animator-release-apk` for the release build. Without signing set up (see below) it contains `app-release-unsigned.apk`, which Android will not install. With signing set up it contains the installable `app-release.apk`. Use the debug APK for testing.
 
 Artifacts are kept for 30 days.
+
+**Sign the release APK (optional)**
+
+1. Create a keystore once on your PC and keep it and its password safe, outside the repo:
+   `keytool -genkeypair -v -keystore fbx-release.jks -alias fbx -keyalg RSA -keysize 2048 -validity 10000`
+2. Convert it to text (Git Bash: `base64 -w0 fbx-release.jks`).
+3. Repository → Settings → Secrets and variables → Actions → add these secrets: `ANDROID_KEYSTORE_BASE64` (the text from step 2), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` (for example `fbx`), `ANDROID_KEY_PASSWORD`.
+
+From the next build the release APK is signed automatically. If `ANDROID_KEYSTORE_BASE64` is not set, the release APK stays unsigned. Never commit the `.jks` file; if you lose it you cannot update an installed app.
 
 **Publish a GitHub Release with the APK attached**
 
 1. Repository → **Releases** → **Draft a new release**.
 2. Create a tag (for example `v1.0.0`), add a title, click **Publish release**.
-3. The workflow starts automatically. If both builds succeed, the release APK is attached to that Release as `fbx-animator-<tag>-release-unsigned.apk`. If the build fails, nothing is attached.
+3. The workflow starts automatically. If both builds succeed, the release APK is attached to that Release as `fbx-animator-<tag>-release.apk` (or `-release-unsigned.apk` if signing isn't set up). If the build fails, nothing is attached.
 
 The version code is not changed automatically. Edit `versionCode` / `versionName` in `android/app/build.gradle.kts` yourself before a release.
+
+## Fewer approval prompts, and running in the background
+
+**Approvals.** The "approve this tool call" prompts come from the Claude app, not from this app or the relay, so nothing here can switch them off. Two things reduce them:
+
+- The relay has a `batch` tool that runs many commands (for example `set_clip` plus 100 `set_keyframe`) in one call, so a whole walk cycle needs one approval. Tell Claude: "Use the batch tool for all keyframes." `get_screenshot` is the only tool that cannot go inside a batch.
+- In the Claude app's connector settings for this connector, set its tools to always allow if your app version offers that (the wording and location vary by app and plan).
+
+**Background running.** When you tap **Connect** in the Link tab, the app starts a foreground service (a "FBX Animator is linked to Claude" notification) with a wake lock and Wi-Fi lock, so the link keeps working with the screen off or the app in the background. Back sends the app to the background while linked. Android 13+ asks to show notifications, and the app asks once to be exempt from battery optimisation; accept both for the most reliable result. The service stops when you tap **Disconnect** or swipe the app away from recent apps. Some phone makers (Xiaomi, Huawei, Samsung "sleeping apps") kill background apps anyway; if so, also set the app to "Unrestricted" in the phone's battery settings. This has not been tested on a device yet.
 
 ## 3. Connect Claude
 
