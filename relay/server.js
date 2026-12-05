@@ -35,6 +35,19 @@ wss.on('connection', (ws) => {
 });
 setInterval(() => { if (phone) { if (!phone.alive) return phone.terminate(); phone.alive = false; phone.ping(); } }, 25000);
 
+// Measures a WebSocket ping round trip to the phone. Resolves with milliseconds, or null on timeout.
+function pingPhone(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    const ws = phone;
+    if (!ws || ws.readyState !== 1) return resolve(null);
+    const t0 = process.hrtime.bigint();
+    const timer = setTimeout(() => { ws.off('pong', onPong); resolve(null); }, timeoutMs);
+    function onPong() { clearTimeout(timer); resolve(Number(process.hrtime.bigint() - t0) / 1e6); }
+    ws.once('pong', onPong);
+    try { ws.ping(); } catch { clearTimeout(timer); ws.off('pong', onPong); resolve(null); }
+  });
+}
+
 function call(cmd, args = {}, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     if (!phone || phone.readyState !== 1) return reject(new Error('The Android app is not connected. Open the Link tab in the app and tap Connect.'));
@@ -133,6 +146,18 @@ function buildServer() {
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 app.get('/', (_req, res) => res.type('text').send(`fbx-animator relay. Phone ${phone ? 'connected' : 'not connected'}.`));
+// Health check. Async: it probes the phone without blocking other requests, and gives up after 2 s.
+// Public and minimal on purpose: no token, no scene data.
+app.get('/health', async (_req, res) => {
+  const latency = await pingPhone(2000);
+  const connected = !!phone && phone.readyState === 1;
+  res.status(200).json({
+    status: 'ok',
+    uptime_s: Math.round(process.uptime()),
+    phone: { connected, responsive: latency !== null, ping_ms: latency === null ? null : +latency.toFixed(1) },
+    pending_requests: pending.size,
+  });
+});
 app.post(`/mcp/${TOKEN}`, async (req, res) => {
   const server = buildServer();
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

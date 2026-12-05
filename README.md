@@ -25,6 +25,8 @@ TOKEN=<a long random string> npm start
 
 Use the same TOKEN everywhere below. It is the only thing protecting the relay, so make it long (32+ characters) and keep it private.
 
+Health check: `GET https://<your relay host>/health` returns JSON with uptime, whether the phone is connected and responsive, and the phone's ping time (it waits at most 2 seconds for the phone). It needs no token and reveals nothing about your scene, so it is safe to point a hosting provider's health monitor at it.
+
 ## 2. Build the app
 
 1. `cd android && ./setup-three.sh` (once; copies three.js 0.170.0 into the app's assets. On Windows use Git Bash or WSL.)
