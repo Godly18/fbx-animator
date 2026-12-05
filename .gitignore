@@ -1,0 +1,20 @@
+# Gradle / Android build output
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# three.js is downloaded by android/setup-three.sh (locally and in CI)
+android/app/src/main/assets/www/lib/three/
+
+# Node
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db

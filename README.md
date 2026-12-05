@@ -35,6 +35,33 @@ Health check: `GET https://<your relay host>/health` returns JSON with uptime, w
 
 For testing on your home network you can use `ws://<PC address>:8080`.
 
+## Build the APK with GitHub Actions (no local build needed)
+
+The workflow in `.github/workflows/build-android.yml` downloads three.js 0.170.0 (`android/setup-three.sh`), then builds a debug APK and a release APK with the Gradle wrapper (Gradle 8.7, Android Gradle Plugin 8.5.2, Java 17). It runs on every push to `main`, whenever a GitHub Release is published, and on demand.
+
+**Trigger a build manually**
+
+1. Open your repository on GitHub → **Actions** tab.
+2. Choose **Build Android APK** in the left list.
+3. Click **Run workflow**, pick the `main` branch, click the green **Run workflow** button.
+
+**Download the APKs**
+
+1. Actions → click the finished run (green tick).
+2. Scroll to **Artifacts** at the bottom of the run page.
+3. Download `fbx-animator-debug-apk` (contains `app-debug.apk`) and unzip it. Copy the APK to your phone and install it (allow "install unknown apps"). This is the one to use for testing.
+4. Download `fbx-animator-release-apk` for the release build. It contains `app-release-unsigned.apk`. **This APK is unsigned** and Android will not install it until it is signed; no signing keys are stored in this repo. Use the debug APK unless you have set up your own signing.
+
+Artifacts are kept for 30 days.
+
+**Publish a GitHub Release with the APK attached**
+
+1. Repository → **Releases** → **Draft a new release**.
+2. Create a tag (for example `v1.0.0`), add a title, click **Publish release**.
+3. The workflow starts automatically. If both builds succeed, the release APK is attached to that Release as `fbx-animator-<tag>-release-unsigned.apk`. If the build fails, nothing is attached.
+
+The version code is not changed automatically. Edit `versionCode` / `versionName` in `android/app/build.gradle.kts` yourself before a release.
+
 ## 3. Connect Claude
 
 In Claude on the web: Settings → Connectors → Add custom connector, and use `https://<your relay host>/mcp/<TOKEN>`. Once added, the connector should also be available in the mobile app (custom connectors depend on your plan). Turn it on for the chat.

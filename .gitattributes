@@ -1,0 +1,5 @@
+# Keep shell scripts LF so they run on Linux CI even if committed from Windows
+*.sh text eol=lf
+android/gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary

@@ -1,0 +1,168 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+# Least privilege by default; the release-upload job raises it for itself only.
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  THREE_VERSION: "0.170.0"
+
+jobs:
+  build:
+    name: Build debug and release APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node.js (needed by setup-three.sh)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Set up Gradle (with dependency caching)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install three.js ${{ env.THREE_VERSION }} into Android assets
+        run: bash ./setup-three.sh
+
+      - name: Verify three.js files are present
+        run: |
+          set -euo pipefail
+          DEST=app/src/main/assets/www/lib/three
+          missing=0
+          for f in \
+            build/three.module.js \
+            examples/jsm/controls/OrbitControls.js \
+            examples/jsm/controls/TransformControls.js \
+            examples/jsm/loaders/FBXLoader.js \
+            examples/jsm/loaders/TGALoader.js \
+            examples/jsm/exporters/GLTFExporter.js \
+            examples/jsm/libs/fflate.module.js \
+            examples/jsm/curves/NURBSCurve.js \
+            examples/jsm/curves/NURBSUtils.js \
+            examples/jsm/utils/BufferGeometryUtils.js; do
+            if [ ! -s "$DEST/$f" ]; then
+              echo "::error::Missing three.js file: $DEST/$f"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          grep -q "REVISION = '170'" "$DEST/build/three.module.js" \
+            || { echo "::error::three.module.js is not r170"; exit 1; }
+          echo "three.js ${THREE_VERSION} verified."
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK
+        id: debug
+        run: ./gradlew assembleDebug --stacktrace --no-daemon
+
+      - name: Build release APK
+        id: release
+        if: ${{ !cancelled() }}
+        run: ./gradlew assembleRelease --stacktrace --no-daemon
+
+      - name: Report generated APKs
+        if: always()
+        run: |
+          echo "### APK build results" >> "$GITHUB_STEP_SUMMARY"
+          for f in app/build/outputs/apk/debug/*.apk app/build/outputs/apk/release/*.apk; do
+            if [ -f "$f" ]; then
+              echo "- \`$f\` ($(du -h "$f" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if ls app/build/outputs/apk/release/*unsigned*.apk >/dev/null 2>&1; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> The release APK is **UNSIGNED** (no signing config). Sign it before distributing; Android will not install an unsigned APK as-is." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Upload even if the other build failed, as long as its APK exists.
+      - name: Upload debug APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fbx-animator-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload release APK (unsigned)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fbx-animator-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            android/app/build/reports/
+            android/app/build/outputs/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  attach-to-release:
+    name: Attach release APK to GitHub Release
+    # Runs only when a Release is published AND the build job succeeded.
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: fbx-animator-release-apk
+          path: dist
+
+      - name: Name the file and upload to the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          apk="$(ls dist/*.apk | head -n 1)"
+          case "$apk" in
+            *unsigned*) out="dist/fbx-animator-${TAG}-release-unsigned.apk" ;;
+            *)          out="dist/fbx-animator-${TAG}-release.apk" ;;
+          esac
+          mv "$apk" "$out"
+          gh release upload "$TAG" "$out" --clobber --repo "$GITHUB_REPOSITORY"
