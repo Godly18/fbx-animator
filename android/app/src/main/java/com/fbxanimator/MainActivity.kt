@@ -2,13 +2,16 @@ package com.fbxanimator
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.util.Base64
 import android.view.WindowManager
@@ -21,6 +24,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import kotlin.concurrent.thread
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -33,14 +40,93 @@ class MainActivity : AppCompatActivity() {
     private var chooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingExport: ByteArray? = null
     private var keepAlive = false
+    private val store = ProjectStore()
+    private var lastZipUri: Uri? = null
 
     // zip picker (the web page's <input type="file"> routes through here)
     private val pickFile = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        chooserCallback?.onReceiveValue(
-            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-        )
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        lastZipUri = uris?.firstOrNull() // remembered so the zip can be unpacked into its project folder
+        chooserCallback?.onReceiveValue(uris)
         chooserCallback = null
     }
+
+    // Folder picker, used by "Open folder" (mode "open") and when a zip is opened (mode "zip"):
+    // the user chooses in the system file manager where the project lives / the zip is unpacked.
+    private var treeMode = "open"
+    private var pendingStrip = 0
+    private val pickTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val mode = treeMode
+        treeMode = "open"
+        if (uri == null) {
+            if (mode == "zip") emit(JSONObject().put("type", "cancelled"))
+            return@registerForActivityResult
+        }
+        val dir = ProjectStore.treeToFile(uri)
+        val name = dir?.name.orEmpty()
+        if (dir == null || !dir.isDirectory || name.isEmpty() || name == Environment.DIRECTORY_DOWNLOADS) {
+            emit(JSONObject().put("type", if (mode == "zip") "cancelled" else "error")
+                .put("message", "Pick or create a folder for the project, not Download itself."))
+            return@registerForActivityResult
+        }
+        val existed = File(dir, "animations").isDirectory
+        File(dir, "animations").mkdirs()
+        store.root = dir.canonicalFile
+        if (mode == "zip") {
+            val uriZip = lastZipUri
+            emit(JSONObject().put("type", "projectStarted").put("name", name).put("root", dir.path).put("existed", existed))
+            if (uriZip == null) {
+                emit(JSONObject().put("type", "error").put("message", "No zip was picked."))
+            } else {
+                val strip = pendingStrip
+                thread(name = "unzip") {
+                    try {
+                        val n = contentResolver.openInputStream(uriZip)!!.use { store.extract(it, strip) { c -> emit(JSONObject().put("type", "progress").put("done", c)) } }
+                        emit(JSONObject().put("type", "extracted").put("files", n).put("root", dir.path))
+                    } catch (e: Exception) {
+                        emit(JSONObject().put("type", "error").put("message", "Unpacking failed: ${e.message}"))
+                    }
+                }
+            }
+        } else {
+            emit(JSONObject().put("type", "folderPicked").put("name", name).put("root", dir.path))
+        }
+    }
+
+    private fun launchTreePicker(mode: String) {
+        treeMode = mode
+        runOnUiThread {
+            val start = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download")
+            pickTree.launch(start)
+        }
+    }
+
+    private val askLegacyStorage = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+
+    // events to the web page (progress, folder picked, errors)
+    private fun emit(ev: JSONObject) {
+        web.post { web.evaluateJavascript("window.__projectEvent && window.__projectEvent(${ev})", null) }
+    }
+
+    private fun hasStorageAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestStorageAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        } else {
+            askLegacyStorage.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+        }
+    }
+
+    private fun needsPermission() = JSONObject().put("ok", false).put("needs_permission", true)
+        .put("error", "Allow \"All files access\" for FBX Animator in the screen that just opened, come back, then try again.")
+        .toString()
 
     // save dialog for the exported zip
     private val createDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
@@ -98,6 +184,60 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class Bridge {
+        // ---- project folders (a folder the user picks, with an animations folder inside) ----
+
+        /**
+         * A zip was just opened: show the system file manager so the user picks (or creates) the folder
+         * to unpack it into. The result arrives as "projectStarted" (then "extracted") events, or "cancelled".
+         */
+        @JavascriptInterface
+        fun startProject(name: String, strip: Int): String {
+            if (!hasStorageAccess()) { runOnUiThread { requestStorageAccess() }; return needsPermission() }
+            if (lastZipUri == null) return JSONObject().put("ok", false).put("error", "No zip was picked.").toString()
+            pendingStrip = strip
+            launchTreePicker("zip")
+            return JSONObject().put("ok", true).put("pending", true).toString()
+        }
+
+        /** Open the system folder picker; the result arrives as a "folderPicked" event. */
+        @JavascriptInterface
+        fun pickProjectFolder(): String {
+            if (!hasStorageAccess()) { runOnUiThread { requestStorageAccess() }; return needsPermission() }
+            launchTreePicker("open")
+            return JSONObject().put("ok", true).put("pending", true).toString()
+        }
+
+        @JavascriptInterface fun listProject(): String = store.list()
+        @JavascriptInterface fun readProjectFile(rel: String): String = store.readText(rel)
+        @JavascriptInterface fun writeProjectFile(rel: String, text: String): String = store.writeText(rel, text)
+        @JavascriptInterface fun deleteProjectFile(rel: String): Boolean = store.delete(rel)
+        @JavascriptInterface fun writeProjectBinary(rel: String, base64: String): String =
+            try { store.writeBinary(rel, Base64.decode(base64, Base64.DEFAULT)) } catch (e: Exception) { e.message ?: "write failed" }
+
+        /** Download an https file (a rendered video from the bucket) into the Downloads folder with the system download manager. */
+        @JavascriptInterface
+        fun downloadFile(url: String, name: String) {
+            if (!url.startsWith("https://")) return
+            runOnUiThread {
+                try {
+                    val req = DownloadManager.Request(Uri.parse(url))
+                        .setTitle(store.safeName(name))
+                        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, store.safeName(name))
+                    (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        /** Open an https link (the GitHub run or the finished video) in the phone's browser. */
+        @JavascriptInterface
+        fun openUrl(url: String) {
+            if (!url.startsWith("https://")) return
+            runOnUiThread { try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: Exception) { } }
+        }
+
         @JavascriptInterface
         fun setKeepAlive(on: Boolean) {
             runOnUiThread { applyKeepAlive(on) }
@@ -121,6 +261,11 @@ class MainActivity : AppCompatActivity() {
 
         val loader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            // lets the page fetch files of the open project folder: /project/<relative path>
+            .addPathHandler("/project/", WebViewAssetLoader.PathHandler { path ->
+                val f = store.resolve(path)
+                if (f != null && f.isFile) WebResourceResponse("application/octet-stream", null, FileInputStream(f)) else null
+            })
             .build()
 
         web.settings.apply {

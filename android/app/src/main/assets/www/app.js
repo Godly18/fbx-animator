@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
-import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
-import { TGALoader } from 'three/addons/loaders/TGALoader.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { unzipSync, zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
-import { suggestJoints, skinWeights } from './rigmath.js';
+import { suggestJoints } from './rigmath.js';
+import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys } from './clipmath.js';
+import { parseFbxBytes, buildArmature } from './scenebuild.js';
+import { loadRapier, inflateMesh, coreOnly, autoMargin, simulate } from './physics.js';
+import { normalizeKeys, cameraPoseAt, orbitKeys, renderLength, clipTime } from './camtrack.js';
+import { RENDER_DEFAULTS, cleanSettings, setupLighting, applyLighting, liveBox as liveBoxIn, makeResolver, applyTrack, fitLens, clipToThree } from './engine.js';
 
 /* ------------------------------------------------------------------ helpers */
 const V3 = THREE.Vector3, Q = THREE.Quaternion;
@@ -32,8 +35,7 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDraw
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x15171b);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x3a3f4b, 1.4));
-const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(4, 8, 6); scene.add(sun);
+const lights = setupLighting(scene); // the same light rig the GitHub render uses
 const grid = new THREE.GridHelper(40, 40, 0x4a505e, 0x2a2e38); scene.add(grid);
 const root = new THREE.Group(); root.name = 'SceneRoot'; scene.add(root);
 const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 10000); camera.position.set(4, 3, 6);
@@ -68,11 +70,20 @@ let nodes = new Map();
 const used = new Set();
 const rest = new Map();     // node name -> rest TRS
 const rigs = [];            // created armatures (for the export sidecar)
+const rigJoints = new Map(); // object name -> {joints, at} so a saved project can rebuild the same rig
 const helpers = [];         // skeleton line helpers
 let selected = null;
+const shells = new Map(); // object name -> {mesh}: the transparent collider shells (physics)
+const colData = new Map(); // object name -> inflated shape data used by the simulation
+let showCol = true;
 
 function uniq(base) { let k = base, i = 2; while (used.has(k)) k = `${base}_${i++}`; used.add(k); return k; }
-function register(obj) { obj.traverse((o) => { o.name = uniq(san(o.name || o.type)); }); }
+function register(obj, saved) { // saved = node names from a scene recipe (same traversal order): reuse them so saved tracks still bind
+  const list = []; obj.traverse((o) => list.push(o));
+  const ok = Array.isArray(saved) && saved.length === list.length && saved.every((n) => !used.has(n)) && new Set(saved).size === saved.length;
+  list.forEach((o, i) => { if (ok) { o.name = saved[i]; used.add(saved[i]); } else o.name = uniq(san(o.name || o.type)); });
+  obj.userData.loadNames = list.map((o) => o.name); // kept in the saved scene so a rebuild (here or on the render machine) gets the same names
+}
 function indexNodes() { nodes = new Map(); root.traverse((o) => { if (o !== root) nodes.set(o.name, o); }); }
 function snapshotRest() {
   root.traverse((o) => { if (o !== root && !rest.has(o.name)) rest.set(o.name, { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() }); });
@@ -81,15 +92,16 @@ function refresh() { indexNodes(); snapshotRest(); buildTree(); }
 function find(n) { const o = nodes.get(n); if (!o) throw new Error(`No node named "${n}". Call get_hierarchy to see valid names.`); return o; }
 function hasRig(o) { let r = false; o.traverse((c) => { if (c.isSkinnedMesh) r = true; }); return r; }
 function restPose() {
-  for (const [n, r] of rest) { const o = nodes.get(n); if (!o) continue; o.position.fromArray(r.p); o.quaternion.fromArray(r.q); o.scale.fromArray(r.s); }
+  for (const [n, r] of rest) { const o = nodes.get(n); if (!o) continue; o.position.fromArray(r.p); o.quaternion.fromArray(r.q); o.scale.fromArray(r.s); o.visible = true; }
   root.updateMatrixWorld(true);
 }
 
 function clearScene() {
+  disposeAllShells();
   tc.detach(); selected = null;
   [...root.children].forEach((c) => root.remove(c));
   helpers.splice(0).forEach((h) => scene.remove(h));
-  used.clear(); rest.clear(); rigs.length = 0; nodes = new Map(); lib.forEach((e) => { e.node = null; });
+  used.clear(); rest.clear(); rigs.length = 0; rigJoints.clear(); nodes = new Map(); lib.forEach((e) => { e.node = null; });
   Object.keys(clips).forEach((k) => delete clips[k]); activeClip = null; curTime = 0; playing = false;
 }
 
@@ -103,43 +115,49 @@ const helperFor = new Map();
 const CAT_ORDER = ['characters', 'props', 'bank_lobby', 'vault', 'street', 'vehicles', 'composed_scenes', 'animations'];
 const IMG = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tga']);
 
+// Where asset bytes come from: the zip held in memory, or a project folder on the device/PC.
+let source = 'zip';
 function indexZip(data) {
   const files = [];
   // returning false skips decompression, so this only reads the zip's file list
   unzipSync(data, { filter: (f) => { if (!f.name.endsWith('/') && !f.name.includes('__MACOSX')) files.push({ path: f.name, size: f.originalSize }); return false; } });
+  return indexFiles(files);
+}
+// Saved animation files and project.json live in the project's animations/ folder; they are not assets.
+const isProjectMeta = (p) => /^animations\/.+\.json$/i.test(p);
+function indexFiles(allFiles) {
+  const files = allFiles.filter((f) => !isProjectMeta(f.path));
   const split = files.map((f) => f.path.split('/'));
   const strip = split.length && split.every((p) => p.length > 1 && p[0] === split[0][0]) ? 1 : 0;
   lib = []; texFiles = [];
   files.forEach((f, i) => {
     const parts = split[i].slice(strip); const base = parts[parts.length - 1]; const ext = base.split('.').pop().toLowerCase();
     const cat = parts.length > 1 ? parts[0] : '(top level)';
-    if (ext === 'fbx') lib.push({ path: f.path, cat, name: stem(base), size: f.size, node: null, kind: cat === 'characters' ? 'character' : cat === 'animations' ? 'animation' : cat === 'composed_scenes' ? 'composed' : 'asset' });
-    else if (IMG.has(ext) && cat !== 'previews' && parts.length > 1) texFiles.push({ path: f.path, cat, base });
+    if (ext === 'fbx') lib.push({ path: f.path, rel: parts.join('/'), cat, name: stem(base), size: f.size, node: null, kind: cat === 'characters' ? 'character' : cat === 'animations' ? 'animation' : cat === 'composed_scenes' ? 'composed' : 'asset' });
+    else if (IMG.has(ext) && cat !== 'previews' && parts.length > 1) texFiles.push({ path: f.path, rel: parts.join('/'), cat, base });
   });
   const rank = (c) => { const i = CAT_ORDER.indexOf(c); return i < 0 ? 99 : i; };
   lib.sort((a, b) => rank(a.cat) - rank(b.cat) || a.cat.localeCompare(b.cat) || a.name.localeCompare(b.name));
+  return strip;
 }
-const extract = (path) => unzipSync(zipData, { filter: (f) => f.name === path })[path];
+const extract = async (path) => {
+  if (source === 'folder') {
+    const r = await fetch('/project/' + path.split('/').map(encodeURIComponent).join('/'));
+    if (!r.ok) throw new Error('Cannot read ' + path + ' from the project folder.');
+    return new Uint8Array(await r.arrayBuffer());
+  }
+  return unzipSync(zipData, { filter: (f) => f.name === path })[path];
+};
 
-function textureMap(e) {
+async function textureMap(e) {
   const map = {};
   for (const t of texFiles.filter((x) => x.cat === e.cat)) {
-    if (!texCache.has(t.path)) texCache.set(t.path, URL.createObjectURL(new Blob([extract(t.path)])) + '#' + t.base);
+    if (!texCache.has(t.path)) texCache.set(t.path, URL.createObjectURL(new Blob([await extract(t.path)])) + '#' + t.base);
     map[t.base.toLowerCase()] = texCache.get(t.path);
   }
   return map;
 }
-function loadManager(map) {
-  const mgr = new THREE.LoadingManager();
-  mgr.setURLModifier((u) => { const b = decodeURIComponent(u.split(/[\\/]/).pop().split('#')[0].split('?')[0]).toLowerCase(); return map[b] || u; });
-  mgr.addHandler(/\.tga$/i, new TGALoader(mgr));
-  return mgr;
-}
-async function parseFbx(e) {
-  const url = URL.createObjectURL(new Blob([extract(e.path)]));
-  try { return await new FBXLoader(loadManager(textureMap(e))).loadAsync(url + '#' + e.path.split('/').pop()); }
-  finally { URL.revokeObjectURL(url); }
-}
+async function parseFbx(e) { return parseFbxBytes(await extract(e.path), e.path.split('/').pop(), await textureMap(e)); }
 
 function convertClip(ac, mapName) {
   const c = { name: ac.name, duration: ac.duration, fps: 30, loop: true, tracks: {} };
@@ -147,7 +165,7 @@ function convertClip(ac, mapName) {
   for (const t of ac.tracks) {
     const i = t.name.lastIndexOf('.'); const node = mapName(t.name.slice(0, i)); const k = keyOf[t.name.slice(i + 1)];
     if (!node || !k) continue;
-    const w = k === 'q' ? 4 : 3; const tr = (c.tracks[node] ??= { p: [], q: [], s: [], m: {} });
+    const w = k === 'q' ? 4 : 3; const tr = (c.tracks[node] ??= { p: [], q: [], s: [], v: [], m: {} });
     for (let j = 0; j < t.times.length; j++) tr[k].push([t.times[j], ...Array.from(t.values.slice(j * w, j * w + w))]);
   }
   return c;
@@ -163,14 +181,14 @@ function importEmbedded(obj, map) {
   return out;
 }
 
-async function addAsset(path) {
+async function addAsset(path, savedNames) {
   const e = lib.find((x) => x.path === path); if (!e) throw new Error('Not in the library: ' + path);
   if (e.kind === 'animation') return loadAnimSource(e);
   if (e.node && nodes.has(e.node)) return { name: e.node, already_in_scene: true };
   const obj = await parseFbx(e);
   obj.name = e.name;
   const orig = []; obj.traverse((o) => orig.push([o.name, o]));
-  register(obj);
+  register(obj, savedNames);
   const map = new Map(); orig.forEach(([n, o]) => { if (!map.has(n)) map.set(n, o.name); });
   obj.traverse((o) => { if (o.isMesh) o.frustumCulled = false; });
   const first = !root.children.length;
@@ -178,6 +196,7 @@ async function addAsset(path) {
   root.add(obj); e.node = obj.name;
   const imported = importEmbedded(obj, map);
   refresh(); if (first) frameAll(); syncAnimUI();
+  try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); }
   const morphs = []; obj.traverse((o) => { if (o.morphTargetDictionary && !morphs.length) morphs.push(...Object.keys(o.morphTargetDictionary)); });
   return { name: obj.name, kind: e.kind, rigged: hasRig(obj), embedded_clips: imported, morph_targets: morphs.length };
 }
@@ -192,9 +211,9 @@ function removeAsset(name) {
   if (ri >= 0) {
     const r = rigs[ri]; const arm = nodes.get(r.armature); if (arm) drop(arm);
     const h = helperFor.get(r.armature); if (h) { scene.remove(h); helpers.splice(helpers.indexOf(h), 1); helperFor.delete(r.armature); }
-    rigs.splice(ri, 1);
+    rigs.splice(ri, 1); rigJoints.delete(name);
   }
-  drop(o);
+  drop(o); disposeShell(name); delete scn.physics[name];
   const e = lib.find((x) => x.node === name); if (e) e.node = null;
   tc.detach(); selected = null; refresh(); syncAnimUI();
 }
@@ -257,7 +276,7 @@ async function applyClip(a) {
   const c = clips[name] ?? (clips[name] = { name, duration: 0, fps: 30, loop: true, tracks: {} });
   for (const [node, tr] of Object.entries(conv.tracks)) {
     if (node === hipsName) tr.p = tr.p.map(([t, x, y, z]) => [t, tRest[0] + (x - sRest[0]) * ratio, tRest[1] + (y - sRest[1]) * ratio, tRest[2] + (z - sRest[2]) * ratio]);
-    c.tracks[node] = { p: tr.p, q: tr.q, s: [], m: {} };
+    c.tracks[node] = { p: tr.p, q: tr.q, s: [], v: [], m: {} };
   }
   c.duration = Math.max(c.duration, ac.duration);
   activeClip = name; syncAnimUI(); seek(0, c);
@@ -322,11 +341,13 @@ async function runBusy(b, fn) {
 async function openZip(file) {
   setStatus('Reading zip…');
   zipData = new Uint8Array(await file.arrayBuffer());
-  clearScene(); texCache.clear(); animSrc.clear(); helperFor.clear();
-  indexZip(zipData);
+  source = 'zip'; closeProject();
+  clearScene(); resetCamera(); texCache.clear(); animSrc.clear(); helperFor.clear(); audioFiles.clear(); syncAudioUI();
+  const strip = indexZip(zipData);
   refresh(); buildLibrary(); syncAnimUI();
   setStatus(`${lib.length} FBX file${lib.length === 1 ? '' : 's'} indexed`);
   toast(lib.length ? 'Zip indexed. Add what you need from the Library tab.' : 'No .fbx files found in that zip.');
+  await startProject(file.name, strip);
 }
 
 /* ------------------------------------------------------------------ scene tree */
@@ -465,7 +486,7 @@ function hierarchy(a = {}) {
   return {
     conventions: { up: '+Y', character_faces: '+Z', character_left: '+X', rotation: 'Euler XYZ in degrees, local rotation relative to parent', units: 'scene units as imported (FBX files are often in centimetres)' },
     objects: list.map((o) => {
-      const b = new THREE.Box3().setFromObject(o);
+      const b = liveBox(o);
       const e = lib.find((x) => x.node === o.name);
       return { name: o.name, kind: /__Armature$/.test(o.name) ? 'armature' : e ? e.kind : 'object', rigged: hasRig(o), has_mesh: hasMesh(o), node_count: countNodes(o), world_bbox: { min: rnd(b.min.toArray(), 3), max: rnd(b.max.toArray(), 3) }, ...(a.summary ? {} : { tree: nodeInfo(o, 0, max) }) };
     }),
@@ -519,50 +540,24 @@ function suggestRigFor(name) {
 }
 function autoRig(name) { const s = suggestRigFor(name); return { ...createArmature(name, s.joints), measured: s.measured }; }
 
-function createArmature(objName, joints) {
+function createArmature(objName, joints, saved) { // saved = {armature, bones:{std:nodeName}} from a scene recipe
   const obj = find(objName);
   if (!Array.isArray(joints) || joints.length < 2) throw new Error('Provide at least 2 joints.');
   const meshes = []; obj.traverse((m) => { if (m.isMesh && !m.isSkinnedMesh) meshes.push(m); });
   if (!meshes.length) throw new Error(hasRig(obj) ? `"${objName}" is already rigged.` : `"${objName}" has no meshes to skin.`);
-  const id = san(objName);
-  const box = new THREE.Box3().setFromObject(obj); const height = box.getSize(new V3()).y || 1;
-  const armature = new THREE.Group(); armature.name = uniq(`${id}__Armature`); root.add(armature);
-  const byStd = new Map(); const list = [];
+  const id = san(objName); const claimed = [];
+  const claim = (want, fallback) => { const n = want && !used.has(want) ? want : uniq(fallback); used.add(n); claimed.push(n); return n; };
+  let res;
   try {
-    for (const j of joints) {
-      if (byStd.has(j.name)) throw new Error(`Duplicate joint "${j.name}".`);
-      if (j.parent && !byStd.has(j.parent)) throw new Error(`Joint "${j.name}": parent "${j.parent}" must be listed before it.`);
-      const b = new THREE.Bone(); b.name = uniq(`${id}__${j.name}`); b.userData.std = j.name;
-      const wp = new V3(...j.position);
-      const rec = { std: j.name, bone: b, world: wp, parent: j.parent || null };
-      if (j.parent) { const p = byStd.get(j.parent); p.bone.add(b); b.position.copy(wp).sub(p.world); }
-      else { armature.add(b); b.position.copy(wp); }
-      byStd.set(j.name, rec); list.push(rec);
-    }
-  } catch (err) { root.remove(armature); list.forEach((r) => used.delete(r.bone.name)); used.delete(armature.name); throw err; }
-  armature.updateMatrixWorld(true);
-  const skeleton = new THREE.Skeleton(list.map((r) => r.bone));
-  const jw = joints.map((j) => ({ name: j.name, parent: j.parent || null, position: j.position, tail: j.tail, bias: j.bias }));
-
-  const v = new V3();
-  for (const m of meshes) {
-    const g = m.geometry.clone(); const pos = g.attributes.position; m.updateWorldMatrix(true, false);
-    const wpos = new Float32Array(pos.count * 3);
-    for (let i = 0; i < pos.count; i++) { v.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld); wpos[3 * i] = v.x; wpos[3 * i + 1] = v.y; wpos[3 * i + 2] = v.z; }
-    const { index, weight } = skinWeights(wpos, jw, height);
-    g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(index, 4));
-    g.setAttribute('skinWeight', new THREE.Float32BufferAttribute(weight, 4));
-    const sm = new THREE.SkinnedMesh(g, m.material);
-    sm.name = m.name; sm.position.copy(m.position); sm.quaternion.copy(m.quaternion); sm.scale.copy(m.scale); sm.frustumCulled = false; sm.userData = m.userData;
-    if (g.morphAttributes.position) { sm.updateMorphTargets(); (m.morphTargetInfluences || []).forEach((x, i) => { sm.morphTargetInfluences[i] = x; }); } // keep face blendshapes
-    [...m.children].forEach((c) => sm.add(c));
-    const par = m.parent; par.remove(m); par.add(sm);
-    par.updateMatrixWorld(true); sm.bind(skeleton);
-  }
+    res = buildArmature({ obj, root, joints, armatureName: claim(saved && saved.armature, `${id}__Armature`), boneName: (std) => claim(saved && saved.bones && saved.bones[std], `${id}__${std}`) });
+  } catch (err) { claimed.forEach((n) => used.delete(n)); throw err; }
+  const { armature, list, jw } = res;
+  const byStd = new Map(list.map((r) => [r.std, r]));
   const h = new THREE.SkeletonHelper(armature); h.visible = $('#skel').checked; scene.add(h); helpers.push(h); helperFor.set(armature.name, h);
+  rigJoints.set(objName, { joints: jw, at: { p: obj.position.toArray(), q: obj.quaternion.toArray(), s: obj.scale.toArray() } });
   rigs.push({ id, object: objName, armature: armature.name, bones: list.map((r) => ({ node: r.bone.name, standard: r.std, parent: r.parent ? byStd.get(r.parent).bone.name : null })) });
   refresh();
-  return { armature: armature.name, bones: list.map((r) => r.bone.name), skinned_meshes: meshes.length, weighting: 'automatic, nearest bone segment (up to 4 influences per vertex); face morph targets kept' };
+  return { armature: armature.name, bones: list.map((r) => r.bone.name), skinned_meshes: res.skinned, weighting: 'automatic, nearest bone segment (up to 4 influences per vertex); face morph targets kept' };
 }
 $('#skel').addEventListener('change', (e) => helpers.forEach((h) => { h.visible = e.target.checked; }));
 
@@ -581,56 +576,34 @@ function getClip(name) {
   if (name) { if (!clips[name]) throw new Error(`No clip "${name}". Use set_clip to create it.`); return clips[name]; }
   return activeClip ? clips[activeClip] : ensureClip('Clip1');
 }
-function lerpKeys(keys, t) {
-  const [a, b, f] = seg(keys, t); const out = [];
-  for (let i = 1; i < a.length; i++) out.push(a[i] + (b[i] - a[i]) * f); return out;
-}
-function slerpKeys(keys, t) {
-  const [a, b, f] = seg(keys, t);
-  return new Q().fromArray(a, 1).slerp(new Q().fromArray(b, 1), f).toArray();
-}
-function seg(keys, t) {
-  if (t <= keys[0][0]) return [keys[0], keys[0], 0];
-  const L = keys[keys.length - 1]; if (t >= L[0]) return [L, L, 0];
-  let i = 0; while (keys[i + 1][0] < t) i++;
-  const a = keys[i], b = keys[i + 1]; return [a, b, (t - a[0]) / (b[0] - a[0])];
-}
 function sample(c, t) {
   for (const [n, tr] of Object.entries(c.tracks)) {
     const o = nodes.get(n); if (!o) continue;
     if (tr.p.length) o.position.fromArray(lerpKeys(tr.p, t));
     if (tr.q.length) o.quaternion.fromArray(slerpKeys(tr.q, t));
     if (tr.s.length) o.scale.fromArray(lerpKeys(tr.s, t));
+    if (tr.v && tr.v.length) o.visible = stepKey(tr.v, t) > 0.5;
     for (const [mn, arr] of Object.entries(tr.m || {})) { const i = o.morphTargetDictionary && o.morphTargetDictionary[mn]; if (i !== undefined && arr.length) o.morphTargetInfluences[i] = lerpKeys(arr, t)[0]; }
   }
   root.updateMatrixWorld(true);
 }
-function put(arr, key) {
-  const i = arr.findIndex((k) => Math.abs(k[0] - key[0]) < 1e-4);
-  if (i >= 0) arr[i] = key; else { arr.push(key); arr.sort((x, y) => x[0] - y[0]); }
-}
 function recordKey(c, node, t, ch) {
-  const o = find(node); const tr = (c.tracks[node] ??= { p: [], q: [], s: [], m: {} }); const r = rest.get(node);
+  const o = find(node); const tr = (c.tracks[node] ??= { p: [], q: [], s: [], v: [], m: {} }); const r = rest.get(node);
   const cur = { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() };
-  for (const k of ch) { if (t > 1e-4 && !tr[k].length && r) put(tr[k], [0, ...r[k]]); put(tr[k], [t, ...cur[k]]); }
+  for (const k of ch) {
+    if (t > 1e-4 && !tr[k].length && r) put(tr[k], [0, ...r[k]]);
+    put(tr[k], [t, ...cur[k]]);
+    if (tr.src && tr.src[k]) put(tr.src[k], [t, ...cur[k]]); // after a physics bake: your edit goes into the authored keys too
+  }
   c.duration = Math.max(c.duration, t); syncAnimUI();
 }
-function seek(t, c = getClip()) { curTime = Math.max(0, t); sample(c, curTime); syncTime(); refreshFields(); }
+function seek(t, c = getClip()) { curTime = Math.max(0, t); sample(c, camView ? clipTime(curTime, c) : curTime); syncTime(); refreshFields(); }
 
-function toThree(c) {
-  const tr = []; const flat = (k) => k.flatMap((x) => x.slice(1)), times = (k) => k.map((x) => x[0]);
-  for (const [n, t] of Object.entries(c.tracks)) {
-    if (t.p.length) tr.push(new THREE.VectorKeyframeTrack(n + '.position', times(t.p), flat(t.p)));
-    if (t.q.length) tr.push(new THREE.QuaternionKeyframeTrack(n + '.quaternion', times(t.q), flat(t.q)));
-    if (t.s.length) tr.push(new THREE.VectorKeyframeTrack(n + '.scale', times(t.s), flat(t.s)));
-    for (const [mn, arr] of Object.entries(t.m || {})) if (arr.length) tr.push(new THREE.NumberKeyframeTrack(`${n}.morphTargetInfluences[${mn}]`, times(arr), arr.map((x) => x[1])));
-  }
-  return new THREE.AnimationClip(c.name, c.duration, tr);
-}
+const toThree = clipToThree;
 function clipSummary() {
   return Object.values(clips).map((c) => ({
     name: c.name, duration: c.duration, fps: c.fps, loop: c.loop, active: c.name === activeClip,
-    animated_nodes: Object.fromEntries(Object.entries(c.tracks).map(([n, t]) => [n, { position_keys: t.p.length, rotation_keys: t.q.length, scale_keys: t.s.length, morph_channels: Object.keys(t.m || {}).length }])),
+    animated_nodes: Object.fromEntries(Object.entries(c.tracks).map(([n, t]) => [n, { position_keys: t.p.length, rotation_keys: t.q.length, scale_keys: t.s.length, visibility_keys: (t.v || []).length, morph_channels: Object.keys(t.m || {}).length }])),
   }));
 }
 
@@ -639,14 +612,14 @@ function syncAnimUI() {
   const sel = $('#clip'); sel.textContent = '';
   Object.keys(clips).forEach((n) => { const o = document.createElement('option'); o.value = n; o.textContent = n; o.selected = n === activeClip; sel.appendChild(o); });
   const c = activeClip && clips[activeClip];
-  if (c) { $('#dur').value = c.duration; $('#fps').value = c.fps; $('#loop').checked = c.loop; $('#time').max = c.duration; }
+  if (c) { $('#dur').value = c.duration; $('#fps').value = c.fps; $('#loop').checked = c.loop; $('#time').max = camView && camKeys.length ? Math.max(c.duration, renderDuration()) : c.duration; }
   syncTime(); renderKeys();
 }
-function syncTime() { $('#time').value = curTime; $('#timeval').textContent = curTime.toFixed(2) + ' s'; }
+function syncTime() { $('#time').value = curTime; $('#timeval').textContent = curTime.toFixed(2) + ' s'; const ct = $('#camtime'); if (ct) ct.value = curTime; }
 function renderKeys() {
   const el = $('#keys'); el.textContent = '';
   const c = activeClip && clips[activeClip]; if (!c || !selected || !c.tracks[selected.name]) return;
-  const tr = c.tracks[selected.name]; const ts = [...new Set([...tr.p, ...tr.q, ...tr.s, ...Object.values(tr.m || {}).flat()].map((k) => +k[0].toFixed(3)))].sort((a, b) => a - b);
+  const tr = c.tracks[selected.name]; const ts = [...new Set([...tr.p, ...tr.q, ...tr.s, ...(tr.v || []), ...Object.values(tr.m || {}).flat()].map((k) => +k[0].toFixed(3)))].sort((a, b) => a - b);
   ts.forEach((t) => { const b = document.createElement('button'); b.textContent = t.toFixed(2); b.onclick = () => seek(t); el.appendChild(b); });
 }
 $('#clip').addEventListener('change', (e) => { activeClip = e.target.value; syncAnimUI(); seek(0); });
@@ -655,18 +628,18 @@ $('#addclip').addEventListener('click', () => { const n = san($('#newclip').valu
 $('#loop').addEventListener('change', (e) => { getClip().loop = e.target.checked; });
 $('#time').addEventListener('input', (e) => { playing = false; updPlay(); seek(parseFloat(e.target.value)); });
 function updPlay() { $('#play').textContent = playing ? 'Pause' : 'Play'; }
-$('#play').addEventListener('click', () => { const c = getClip(); if (!playing && curTime >= c.duration) curTime = 0; playing = !playing; updPlay(); });
+$('#play').addEventListener('click', () => { const c = getClip(); if (!playing && curTime >= (camView && camKeys.length ? renderDuration() : c.duration)) curTime = 0; playing = !playing; updPlay(); });
 document.querySelectorAll('[data-key]').forEach((b) => b.addEventListener('click', () => {
   if (!selected) return toast('Select a node first.');
   const ch = b.dataset.key.split(''); recordKey(getClip(), selected.name, curTime, ch); toast(`Key set at ${curTime.toFixed(2)} s`);
 }));
 $('#delkey').addEventListener('click', () => {
   if (!selected) return; const c = getClip(); const tr = c.tracks[selected.name]; if (!tr) return;
-  ['p', 'q', 's'].forEach((k) => { tr[k] = tr[k].filter((x) => Math.abs(x[0] - curTime) > 1e-3); }); renderKeys();
+  ['p', 'q', 's', 'v'].forEach((k) => { if (tr[k]) tr[k] = tr[k].filter((x) => Math.abs(x[0] - curTime) > 1e-3); }); renderKeys();
 });
 
 function recordMorph(c, node, name, t, v) {
-  const tr = (c.tracks[node] ??= { p: [], q: [], s: [], m: {} }); tr.m ??= {};
+  const tr = (c.tracks[node] ??= { p: [], q: [], s: [], v: [], m: {} }); tr.m ??= {};
   const arr = (tr.m[name] ??= []); if (t > 1e-4 && !arr.length) put(arr, [0, 0]); put(arr, [t, v]);
   c.duration = Math.max(c.duration, t); syncAnimUI();
 }
@@ -682,9 +655,12 @@ function setMorph(a) {
 }
 
 /* ------------------------------------------------------------------ screenshots */
+// World bounding box of what is on screen NOW (see engine.js: three.js caches a skinned mesh's box in its load pose).
+const liveBox = (obj) => liveBoxIn(root, obj);
 function screenshot(a = {}) {
+  if (a.view === 'camera') return cameraShot(a);
   const target = a.object ? find(a.object) : root;
-  const box = new THREE.Box3().setFromObject(target); if (box.isEmpty()) throw new Error('Nothing to show.');
+  const box = liveBox(target); if (box.isEmpty()) throw new Error('Nothing to show.');
   const c = box.getCenter(new V3()), s = box.getSize(new V3());
   const cam = camera.clone(); const aspect = canvas.width / canvas.height; cam.aspect = aspect;
   const t = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
@@ -711,7 +687,7 @@ async function exportZip() {
   if (!root.children.length) return toast('Nothing to export yet.');
   const t0 = curTime; restPose();
   const glb = await new GLTFExporter().parseAsync(root, { binary: true, animations: active.map(toThree) });
-  const objects = root.children.map((o) => { const b = new THREE.Box3().setFromObject(o); return { name: o.name, rigged: hasRig(o), bbox: { min: rnd(b.min.toArray(), 3), max: rnd(b.max.toArray(), 3) } }; });
+  const objects = root.children.map((o) => { const b = liveBox(o); return { name: o.name, rigged: hasRig(o), bbox: { min: rnd(b.min.toArray(), 3), max: rnd(b.max.toArray(), 3) } }; });
   const sidecar = {
     format: 'fbx-animator/1', exported_at: new Date().toISOString(),
     conventions: { up: '+Y', character_faces: '+Z', character_left: '+X', rotation: 'quaternion in glTF, Euler XYZ degrees in tool calls', bone_naming: '<CharacterId>__<StandardBone>' },
@@ -726,8 +702,917 @@ async function exportZip() {
 }
 $('#exportbtn').addEventListener('click', () => exportZip().then((r) => r && toast(`Exported ${r.clips} clip(s). Upload scene_export.zip to Claude.`)));
 
+/* ------------------------------------------------------------------ project folder: scenes, animations, autosave */
+// A project is a folder the user picks when a zip is opened. It holds the unpacked assets, an audio/ folder and an
+// animations/ folder with one sub-folder per SCENE (one scene per scene of the script):
+//   animations/project.json                 scene order, project-wide settings
+//   animations/<Scene>/scene.json           objects (asset, saved node names, rig), camera, audio cues, settings
+//   animations/<Scene>/<Object>.anim.json   the object's keyframes (position, rotation, scale, visibility, morphs)
+// Everything saves automatically. Claude starts a scene with begin_scene, builds and animates it, then starts the next.
+// Projects saved by older versions (animations/<Object>.anim.json, one global camera.json) still open as one scene.
+const native = () => (window.Android && window.Android.writeProjectFile ? window.Android : null);
+let proj = null; // {name, root, group (current scene), scenes:[names], last, written, loaded, trackOwner, restoring, timer, needsName}
+const newScn = () => ({ audio: [], physics: {}, world: {}, baked: false, stale: false }); // per-scene extras saved in scene.json
+let scn = newScn();
+const audioFiles = new Map(); // audio pack: file name -> {size, mem?: Uint8Array (when there is no project folder)}
+const AUDIO_RE = /\.(wav|mp3|ogg|m4a|aac|flac|opus)$/i;
+
+function closeProject() { if (proj && proj.timer) clearInterval(proj.timer); proj = null; setProjLabel(); }
+function setProjLabel(extra) {
+  const el = $('#projmsg'); if (!el) return;
+  el.textContent = proj ? `Project folder: ${proj.root}${proj.group ? ' · scene: ' + proj.group : ''}${extra ? ' · ' + extra : ''}` : (native() ? 'No project folder. Open a zip or a folder to save your animations automatically.' : '');
+}
+window.__projectEvent = (ev) => {
+  if (!ev) return;
+  if (ev.type === 'progress') setStatus(`Copying to project folder… ${ev.done} files`);
+  else if (ev.type === 'extracted') { setStatus(`${lib.length} FBX file${lib.length === 1 ? '' : 's'} · folder ready`); setProjLabel('zip copied (' + ev.files + ' files)'); }
+  else if (ev.type === 'error') toast(ev.message);
+  else if (ev.type === 'projectStarted') projectStarted(ev).catch((err) => toast('Could not start the project: ' + err.message));
+  else if (ev.type === 'cancelled') { setProjLabel(); toast(ev.message || 'No folder chosen, so nothing is saved automatically. Open the zip again to pick one.'); }
+  else if (ev.type === 'folderPicked') openFolder(ev).catch((err) => toast('Open folder failed: ' + err.message));
+};
+window.addEventListener('message', (e) => { if (e.data && e.data.__projectEvent) window.__projectEvent(e.data.__projectEvent); }); // desktop shell
+
+function beginProject(r) {
+  closeProject();
+  proj = { name: r.name, root: r.root, group: null, scenes: [], last: new Map(), written: new Map(), loaded: new Map(), trackOwner: new Map(), restoring: true, metaSaved: false, timer: null, needsName: false };
+  proj.timer = setInterval(() => { try { saveProject(); } catch (err) { log('save failed: ' + err.message); } }, 3000);
+  setProjLabel();
+}
+async function startProject(zipName, strip) {
+  const n = native(); if (!n || !n.startProject) return;
+  let r; try { r = JSON.parse(n.startProject(zipName.replace(/\.zip$/i, ''), strip)); } catch (err) { return toast('Could not open the folder picker: ' + err.message); }
+  if (!r.ok) { setProjLabel(); return toast(r.error || 'Could not open the folder picker.'); }
+  if (r.pending) { setProjLabel('choose where to unpack the zip…'); toast('Choose the folder to unpack the zip into.'); }
+}
+// The user picked the folder (system file manager): the app continues from here.
+async function projectStarted(ev) {
+  if (source !== 'zip' || !zipData) return; // another zip or folder was opened in the meantime
+  beginProject(ev);
+  toast(ev.existed ? 'Project folder found. Restoring saved scenes…' : 'Folder ready. Unpacking the zip…');
+  await openProjectScene();
+}
+async function openFolder(ev) {
+  const n = native(); if (!n) return;
+  setStatus('Reading folder…');
+  const files = JSON.parse(n.listProject());
+  source = 'folder'; zipData = null; closeProject();
+  clearScene(); resetCamera(); texCache.clear(); animSrc.clear(); helperFor.clear();
+  indexFiles(files);
+  refresh(); buildLibrary(); syncAnimUI();
+  setStatus(`${lib.length} FBX file${lib.length === 1 ? '' : 's'} in folder`);
+  beginProject({ name: ev.name, root: ev.root });
+  toast(lib.length ? 'Folder opened. Restoring saved scenes…' : 'No .fbx files found in that folder.');
+  await openProjectScene();
+}
+
+const topOf = (o) => { while (o.parent && o.parent !== root) o = o.parent; return o; };
+const hasTrackData = (tr) => tr.p.length || tr.q.length || tr.s.length || (tr.v && tr.v.length) || Object.keys(tr.m || {}).length;
+function collectByObject() {
+  const arm = new Map(rigs.map((r) => [r.armature, r.object])); const out = new Map();
+  for (const c of Object.values(clips)) for (const [n, tr] of Object.entries(c.tracks)) {
+    if (!hasTrackData(tr)) continue;
+    const o = nodes.get(n); let owner = null;
+    if (o) { const t = topOf(o); owner = arm.get(t.name) || t.name; } else owner = proj.trackOwner.get(n) || null; // keep tracks of objects that are not in the scene right now
+    if (!owner) continue;
+    const d = out.get(owner) || out.set(owner, new Map()).get(owner);
+    const cc = d.get(c.name) || d.set(c.name, { name: c.name, duration: c.duration, fps: c.fps, loop: c.loop, tracks: {} }).get(c.name);
+    cc.tracks[n] = tr;
+  }
+  return out;
+}
+const safeFolder = (s) => s.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+const cleanSceneName = (s) => safeFolder(String(s || '').trim()).replace(/[^A-Za-z0-9_-]/g, '_').replace(/^\.+|\.+$/g, '').slice(0, 40);
+const sceneDir = (name = proj && proj.group) => (name ? 'animations/' + name : 'animations');
+const sceneSettings = () => ({ background: rcfg.background, shadows: rcfg.shadows, ambient_intensity: rcfg.ambient_intensity, sun_intensity: rcfg.sun_intensity, sun_position: rcfg.sun_position, cull_offscreen: rcfg.cull_offscreen, clip: rcfg.clip, duration: rcfg.duration });
+
+/** The objects of the current scene, as saved in scene.json (enough to rebuild the scene from the asset files). */
+function sceneObjects() {
+  const armNames = new Set(rigs.map((r) => r.armature)); const out = [];
+  for (const o of root.children) {
+    if (armNames.has(o.name) || !hasMesh(o)) continue;
+    const e = lib.find((x) => x.node === o.name); if (!e) continue;
+    const rj = rigJoints.get(o.name), rg = rigs.find((r) => r.object === o.name), rst = rest.get(o.name);
+    out.push({
+      name: o.name, asset: e.rel, cat: e.cat, kind: e.kind, loadNames: o.userData.loadNames || null,
+      transform: rj ? rj.at : rst ? { p: rst.p, q: rst.q, s: rst.s } : { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() },
+      rig: rj && rg ? { joints: rj.joints, armature: rg.armature, bones: Object.fromEntries(rg.bones.map((b) => [b.standard, b.node])) } : null,
+      physics: scn.physics[o.name] || null,
+    });
+  }
+  return out;
+}
+const audioEnd = () => scn.audio.reduce((m, c) => Math.max(m, cueEnd(c)), 0);
+const cueEnd = (c) => (c.end != null ? c.end : c.start + (c.dur || 0));
+
+function writeIf(rel, obj, strip = ['saved', 'updated']) {
+  const n = native(); const text = JSON.stringify(obj);
+  const key = JSON.stringify(obj, (k, v) => (strip.includes(k) ? undefined : v));
+  if (proj.last.get(rel) === key) return false;
+  const res = n.writeProjectFile(rel, text);
+  if (res !== 'ok') { log('save failed: ' + res); toast('Could not save ' + rel + ': ' + res); return false; }
+  proj.last.set(rel, key); return true;
+}
+
+function saveProject() {
+  const n = native(); if (!n || !proj || proj.restoring) return;
+  const stamp = new Date().toISOString();
+  let wrote = 0;
+  if (proj.group) {
+    const scene = { format: 'fbx-animator-scene/1', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), audio: scn.audio, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, saved: stamp };
+    if (writeIf(`${sceneDir()}/scene.json`, scene)) wrote++;
+  } else {
+    const camText = JSON.stringify({ format: 'fbx-animator-camera/1', settings: rcfg, keys: camRaw }); // older projects keep one global camera file
+    if ((camRaw.length || proj.camLast) && camText !== proj.camLast && n.writeProjectFile('animations/camera.json', camText) === 'ok') proj.camLast = camText;
+  }
+  const by = collectByObject();
+  const names = [...by.keys()].sort();
+  proj.needsName = names.length > 1 && !proj.group; // two or more animated objects but no scene yet: Claude must name the scene
+  showNameBox();
+  for (const name of names) {
+    const rel = `${sceneDir()}/${san(name)}.anim.json`;
+    const prev = proj.loaded.get(name); const rj = rigJoints.get(name); const rst = rest.get(name);
+    const core = { format: 'fbx-animator-anim/1', object: name, transform: rj ? rj.at : rst ? rst : prev ? prev.transform : null, rig: rj ? rj.joints : prev ? prev.rig || null : null, clips: [...by.get(name).values()] };
+    if (!writeIf(rel, { ...core, saved: stamp })) continue;
+    wrote++;
+    for (const [old, obj] of [...proj.written]) if (obj === name && old !== rel) { if (n.deleteProjectFile(old)) proj.written.delete(old); } // renamed scene: drop the old copy
+    proj.written.set(rel, name);
+  }
+  // an object whose tracks were all cleared no longer has a file
+  for (const [rel, obj] of [...proj.written]) if (!by.has(obj) && !proj.loaded.has(obj) && n.deleteProjectFile(rel)) proj.written.delete(rel);
+  const meta = { format: 'fbx-animator-project/2', name: proj.name, group: proj.group, scenes: proj.scenes, settings: { width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, updated: stamp };
+  if (writeIf('animations/project.json', meta)) wrote++;
+  if (wrote) { setProjLabel('saved ' + new Date().toLocaleTimeString()); syncScenesUI(); }
+}
+let saveTimer = 0;
+const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { saveProject(); } catch (err) { log('save failed: ' + err.message); } }, 500); };
+const markDirty = () => { if (scn.baked) scn.stale = true; saveSoon(); }; // an edit after a physics bake means the bake is out of date
+
+/* ---- scene name / scenes ---- */
+function needsSceneName() {
+  if (!proj || proj.restoring || proj.group) return false;
+  try { return collectByObject().size > 1; } catch { return false; }
+}
+// Names (or renames) the current scene. A project that has no scene yet puts its current work into this one.
+function setSceneName(raw) {
+  if (!proj) throw new Error('No project folder is open. Open a zip (and pick a folder) or use Open folder first.');
+  const name = cleanSceneName(raw); if (!name) throw new Error('Give the scene a short name, for example Bank_Heist_Lobby.');
+  if (name === proj.group) return name;
+  if (proj.scenes.includes(name)) throw new Error(`There is already a scene called "${name}".`);
+  const n = native(); const old = proj.group;
+  if (old) { n.deleteProjectFile(`animations/${old}/scene.json`); proj.scenes = proj.scenes.map((s) => (s === old ? name : s)); proj.last.delete(`animations/${old}/scene.json`); }
+  else proj.scenes.push(name);
+  proj.group = name; proj.needsName = false; proj.last.clear();
+  saveProject(); showNameBox(); setProjLabel();
+  return name;
+}
+function showNameBox() {
+  const box = $('#namebox'); if (!box) return;
+  const show = !!(proj && proj.needsName);
+  if (box.hidden === show) box.hidden = !show;
+}
+$('#namebtn') && $('#namebtn').addEventListener('click', () => {
+  const inp = $('#nameinp');
+  try { const nm = setSceneName(inp.value); inp.value = ''; toast('Scene: ' + nm); } catch (err) { toast(err.message); }
+});
+
+// Empty the viewport and the per-scene state. Project-wide settings (size, fps) stay.
+function resetSceneContents() {
+  const keep = { width: rcfg.width, height: rcfg.height, fps: rcfg.fps };
+  clearScene(); camRaw = []; camKeys = []; rcfg = cleanSettings(keep, RENDER_DEFAULTS); camView = false;
+  const cb = $('#camview'); if (cb) cb.checked = false;
+  scn = newScn(); camBackground(); lightsFor(); buildLibrary(); refresh(); syncAnimUI(); syncCamUI();
+}
+function requireProject() {
+  if (!proj || !native()) throw new Error('Scenes are saved in a project folder: open a zip (and pick a folder) or use Open folder first.');
+  if (proj.restoring) throw new Error('The project is still loading. Try again in a moment.');
+}
+function beginScene(raw) {
+  requireProject();
+  const name = cleanSceneName(raw); if (!name) throw new Error('Give the scene a short name, for example Lobby_Heist (letters, digits, _ or -).');
+  if (proj.scenes.includes(name)) throw new Error(`Scene "${name}" already exists. Use open_scene to continue it.`);
+  if (!proj.group && (root.children.length || Object.keys(clips).length)) throw new Error('The current work is not in a scene yet. Call name_scene to name it first, then begin_scene for the next one.');
+  saveProject();
+  resetSceneContents();
+  proj.group = name; proj.scenes.push(name); proj.needsName = false;
+  proj.last.clear(); proj.written.clear(); proj.loaded.clear(); proj.trackOwner.clear();
+  saveProject(); showNameBox(); setProjLabel();
+  return { scene: name, order: proj.scenes.indexOf(name) + 1, note: 'Empty scene. add_assets, animate, set the camera; it saves automatically. Call begin_scene again for the next scene of the script.' };
+}
+async function openScene(raw) {
+  requireProject();
+  const name = cleanSceneName(raw); if (!proj.scenes.includes(name)) throw new Error(`No scene "${name}". Call list_scenes.`);
+  if (name === proj.group) return { scene: name, already_open: true };
+  saveProject(); resetSceneContents();
+  proj.group = name; proj.last.clear(); proj.written.clear(); proj.loaded.clear(); proj.trackOwner.clear(); proj.restoring = true;
+  await restoreScene(name);
+  return { scene: name, objects: root.children.filter((o) => !/__Armature$/.test(o.name)).map((o) => o.name), duration: renderDuration() };
+}
+function readJson(rel) { const n = native(); try { const t = n.readProjectFile(rel); return t ? JSON.parse(t) : null; } catch { return null; } }
+function sceneInfo(name) {
+  if (name === proj.group) return { name, current: true, objects: sceneObjects().length, duration: +renderDuration().toFixed(2), camera_keys: camKeys.length, audio_cues: scn.audio.length, physics_baked: scn.baked, physics_stale: scn.stale };
+  const sj = readJson(`animations/${name}/scene.json`);
+  return sj ? { name, objects: (sj.objects || []).length, duration: sj.duration, camera_keys: (sj.camera || []).length, audio_cues: (sj.audio || []).length, physics_baked: !!(sj.physics && sj.physics.baked), physics_stale: !!(sj.physics && sj.physics.stale) } : { name, missing: true };
+}
+function listScenes() {
+  requireProject();
+  const list = proj.scenes.map((s, i) => ({ order: i + 1, ...sceneInfo(s) }));
+  const total = list.reduce((a, s) => a + (s.duration || 0), 0);
+  return { project: proj.name, current: proj.group, scenes: list, total_seconds: +total.toFixed(2), frames_at_fps: Math.round(total * rcfg.fps), render: { width: rcfg.width, height: rcfg.height, fps: rcfg.fps } };
+}
+function deleteScene(raw) {
+  requireProject();
+  const name = cleanSceneName(raw); if (!proj.scenes.includes(name)) throw new Error(`No scene "${name}".`);
+  const n = native(); const files = JSON.parse(n.listProject()).map((f) => f.path).filter((p) => p.startsWith(`animations/${name}/`) && p.endsWith('.json'));
+  files.forEach((f) => n.deleteProjectFile(f));
+  proj.scenes = proj.scenes.filter((s) => s !== name);
+  if (proj.group === name) { resetSceneContents(); proj.group = null; proj.last.clear(); proj.written.clear(); proj.loaded.clear(); proj.trackOwner.clear(); }
+  saveProject(); setProjLabel();
+  return { deleted: name, removed_files: files.length, scenes: proj.scenes };
+}
+function reorderScenes(order) {
+  requireProject();
+  const names = (order || []).map(cleanSceneName);
+  if (names.length !== proj.scenes.length || !names.every((x) => proj.scenes.includes(x)) || new Set(names).size !== names.length) throw new Error('order must list every existing scene exactly once: ' + proj.scenes.join(', '));
+  proj.scenes = names; saveProject(); return { scenes: proj.scenes };
+}
+
+/* ---- opening a project: scenes found in the folder ---- */
+async function openProjectScene() {
+  const n = native(); if (!n || !proj) return;
+  const p = proj;
+  let files = []; try { files = JSON.parse(n.listProject()); } catch {}
+  const meta = readJson('animations/project.json') || {};
+  const found = files.map((f) => f.path.match(/^animations\/([^/]+)\/scene\.json$/)).filter(Boolean).map((m) => m[1]);
+  p.scenes = [...(meta.scenes || []).filter((s) => found.includes(s)), ...found.filter((s) => !(meta.scenes || []).includes(s))];
+  if (meta.settings) rcfg = cleanSettings(meta.settings, rcfg);
+  indexAudio(files);
+  if (p.scenes.length) {
+    const first = p.scenes.includes(meta.group) ? meta.group : p.scenes[0];
+    p.group = first;
+    await restoreScene(first);
+  } else { // an older project (no scene.json): its saved animations open as one scene, named by Claude later
+    const legacy = files.some((f) => /^animations\/.+\.anim\.json$/i.test(f.path));
+    p.group = legacy && meta.group ? meta.group : null;
+    if (p.group && !p.scenes.includes(p.group)) p.scenes.push(p.group);
+    await restoreScene(p.group);
+  }
+}
+
+async function restoreScene(name) {
+  const n = native(); if (!n || !proj) return;
+  const p = proj; p.restoring = true;
+  try {
+    let files = []; try { files = JSON.parse(n.listProject()); } catch {}
+    const dir = sceneDir(name);
+    const sj = name ? readJson(`${dir}/scene.json`) : null;
+    if (sj) {
+      rcfg = cleanSettings({ ...(sj.settings || {}), width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, RENDER_DEFAULTS);
+      camRaw = Array.isArray(sj.camera) ? sj.camera : []; camKeys = camRaw.length ? normalizeKeys(camRaw) : [];
+      scn = { ...newScn(), audio: Array.isArray(sj.audio) ? sj.audio : [], physics: {}, world: (sj.physics && sj.physics.world) || {}, baked: !!(sj.physics && sj.physics.baked), stale: !!(sj.physics && sj.physics.stale) };
+      lightsFor();
+    } else if (!name) {
+      const d = readJson('animations/camera.json');
+      if (d && d.format === 'fbx-animator-camera/1' && Array.isArray(d.keys)) { rcfg = cleanSettings(d.settings || {}); camRaw = d.keys; camKeys = normalizeKeys(camRaw); p.camLast = JSON.stringify(d); lightsFor(); }
+    }
+    const best = new Map(); const re = new RegExp('^' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/[^/]+\\.anim\\.json$', 'i');
+    for (const f of files) {
+      if (!re.test(f.path)) continue;
+      const d = readJson(f.path);
+      if (!d || d.format !== 'fbx-animator-anim/1' || !d.object || !Array.isArray(d.clips)) continue;
+      p.written.set(f.path, d.object);
+      const cur = best.get(d.object); if (!cur || (d.saved || '') > (cur.saved || '')) best.set(d.object, d);
+    }
+    const order = []; // objects in the saved order first, then any that only have animation files
+    for (const o of (sj && sj.objects) || []) order.push([o.name, o]);
+    for (const k of best.keys()) if (!order.some(([x]) => x === k)) order.push([k, null]);
+    const notes = []; let i = 0;
+    for (const [oname, rec] of order) {
+      setStatus(`Restoring ${++i}/${order.length}: ${oname}`);
+      const d = best.get(oname) || null;
+      if (d) {
+        p.loaded.set(oname, d);
+        for (const c of d.clips) for (const node of Object.keys(c.tracks)) p.trackOwner.set(node, oname);
+        for (const c of d.clips) {
+          const cl = (clips[c.name] ??= { name: c.name, duration: c.duration, fps: c.fps, loop: c.loop, tracks: {} });
+          cl.duration = Math.max(cl.duration, c.duration); Object.assign(cl.tracks, c.tracks);
+        }
+      }
+      try {
+        let o = nodes.get(oname);
+        if (!o) {
+          const e = (rec && lib.find((x) => x.rel === rec.asset && x.kind !== 'animation')) || lib.find((x) => x.name === oname && x.kind !== 'animation');
+          if (!e) { notes.push(`${oname} is not in this library`); continue; }
+          await addAsset(e.path, rec && rec.loadNames); o = find(e.node || oname);
+        }
+        const tf = (rec && rec.transform) || (d && d.transform);
+        if (tf) { o.position.fromArray(tf.p); o.quaternion.fromArray(tf.q); o.scale.fromArray(tf.s); rest.set(o.name, { p: tf.p, q: tf.q, s: tf.s }); o.updateMatrixWorld(true); }
+        const rig = rec && rec.rig;
+        if (rig && Array.isArray(rig.joints) && rig.joints.length && !hasRig(o)) createArmature(o.name, rig.joints, rig);
+        else if (d && Array.isArray(d.rig) && d.rig.length && !hasRig(o)) createArmature(o.name, d.rig);
+        if (rec && rec.physics) { scn.physics[o.name] = rec.physics; if (rec.physics.collider === false || rec.physics.margin != null) { try { buildShell(o); } catch { /* shell is optional */ } } }
+      } catch (err) { notes.push(`${oname}: ${err.message}`); }
+    }
+    activeClip = (sj && sj.settings && sj.settings.clip && clips[sj.settings.clip] ? sj.settings.clip : null) || Object.keys(clips)[0] || null;
+    syncAnimUI(); refresh(); if (activeClip) seek(0); else root.updateMatrixWorld(true);
+    if (order.length || name) toast(notes.length ? 'Restored with problems: ' + notes.join('; ') : name ? `Scene "${name}" opened (${order.length} object${order.length === 1 ? '' : 's'}).` : `Restored ${order.length} animated object${order.length === 1 ? '' : 's'}.`);
+  } finally {
+    syncCamUI(); p.restoring = false; setProjLabel(); syncScenesUI();
+    setStatus(`${lib.length} FBX file${lib.length === 1 ? '' : 's'} · ${Object.keys(clips).length} clip${Object.keys(clips).length === 1 ? '' : 's'}`);
+  }
+}
+
+/* ---- audio pack ---- */
+function indexAudio(files) {
+  audioFiles.clear();
+  for (const f of files) { const m = f.path.match(/^audio\/([^/]+)$/); if (m && AUDIO_RE.test(m[1])) audioFiles.set(m[1], { size: f.size }); }
+  syncAudioUI();
+}
+async function openAudioZip(file) {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const found = unzipSync(data, { filter: (f) => !f.name.endsWith('/') && !f.name.includes('__MACOSX') && AUDIO_RE.test(f.name) });
+  const n = native(); let saved = 0, skipped = 0;
+  for (const [path, bytes] of Object.entries(found)) {
+    const base = san(path.split('/').pop().replace(AUDIO_RE, '')) + '.' + path.split('.').pop().toLowerCase();
+    if (n && proj && n.writeProjectBinary) {
+      if (bytes.length > 80 * 1048576) { skipped++; continue; }
+      const res = n.writeProjectBinary('audio/' + base, b64(bytes)); if (res !== 'ok') { toast('Could not save ' + base + ': ' + res); skipped++; continue; }
+      audioFiles.set(base, { size: bytes.length });
+    } else audioFiles.set(base, { size: bytes.length, mem: bytes });
+    saved++;
+  }
+  syncAudioUI();
+  toast(saved ? `${saved} audio file${saved === 1 ? '' : 's'} added${skipped ? `, ${skipped} skipped` : ''}${n && proj ? '' : ' (kept in memory: open a project folder to keep them)'}.` : 'No audio files found in that zip.');
+}
+async function audioBytes(base) {
+  const a = audioFiles.get(base); if (!a) throw new Error(`No audio file "${base}". Call list_audio.`);
+  if (a.mem) return a.mem;
+  const r = await fetch('/project/audio/' + encodeURIComponent(base)); if (!r.ok) throw new Error('Cannot read audio/' + base);
+  return new Uint8Array(await r.arrayBuffer());
+}
+const audioDur = new Map();
+async function audioDuration(base) {
+  if (audioDur.has(base)) return audioDur.get(base);
+  const url = URL.createObjectURL(new Blob([await audioBytes(base)]));
+  const d = await new Promise((res) => {
+    const a = new Audio(); const t = setTimeout(() => res(null), 4000);
+    a.preload = 'metadata'; a.onloadedmetadata = () => { clearTimeout(t); res(Number.isFinite(a.duration) ? +a.duration.toFixed(3) : null); }; a.onerror = () => { clearTimeout(t); res(null); }; a.src = url;
+  });
+  URL.revokeObjectURL(url); audioDur.set(base, d); return d;
+}
+function findAudio(name) {
+  const k = String(name).toLowerCase().replace(/^audio\//, '');
+  const all = [...audioFiles.keys()];
+  const hit = all.find((x) => x.toLowerCase() === k) || all.find((x) => x.toLowerCase().replace(AUDIO_RE, '') === k.replace(AUDIO_RE, ''));
+  if (!hit) throw new Error(`No audio file "${name}". Call list_audio (the audio pack must be opened first).`);
+  return hit;
+}
+async function listAudio(a = {}) {
+  const q = (a.search || '').toLowerCase(); const out = [];
+  for (const [name, f] of audioFiles) if (!q || name.toLowerCase().includes(q)) out.push({ name, size_kb: Math.round(f.size / 1024), duration: a.probe === false ? undefined : await audioDuration(name).catch(() => null) });
+  return { total: audioFiles.size, files: out.slice(0, a.limit || 300) };
+}
+async function setAudio(a) {
+  const file = findAudio(a.file); const dur = await audioDuration(file).catch(() => null);
+  const start = Math.max(0, +a.start || 0);
+  const cue = { file, start, volume: a.volume == null ? 1 : Math.min(4, Math.max(0, +a.volume)), fade_in: Math.max(0, +a.fade_in || 0), fade_out: Math.max(0, +a.fade_out || 0), loop: !!a.loop, end: a.end == null ? null : +a.end, dur: dur || 0, label: a.label || undefined };
+  if (cue.end != null && !(cue.end > start)) throw new Error('end must be later than start.');
+  if (cue.loop && cue.end == null) throw new Error('A looping cue needs an end time (seconds on this scene\'s timeline).');
+  scn.audio = scn.audio.filter((c) => !(c.file === file && Math.abs(c.start - start) < 1e-3)); scn.audio.push(cue); scn.audio.sort((x, y) => x.start - y.start);
+  syncCamUI(); saveSoon();
+  return { cue, scene_length: +renderDuration().toFixed(2), note: dur ? undefined : 'Could not read this file\'s length; give end explicitly if the scene should cover it.' };
+}
+
+/* ------------------------------------------------------------------ camera director + render package */
+// Claude directs the camera (a track of keys, see camtrack.js). The app is the render engine: it previews the shot,
+// takes camera-view screenshots, and packs only what the camera sees (scene.glb + render.json) for a headless run of the
+// same three.js engine on GitHub Actions (render/render.mjs), which draws every frame and encodes the mp4 with ffmpeg.
+let camRaw = [];                          // camera keys as given (time, position, look_at ...)
+let camKeys = [];                         // the same, normalised
+let rcfg = { ...RENDER_DEFAULTS };        // render settings
+let camView = false;                      // viewport shows the camera's frame instead of the free orbit view
+const dirCam = new THREE.PerspectiveCamera(50, 16 / 9, 0.05, 20000);
+const resolveNode = makeResolver(root, (n) => nodes.get(n));
+const renderClip = () => (rcfg.clip && clips[rcfg.clip]) || (activeClip && clips[activeClip]) || null;
+const renderDuration = () => renderLength(camKeys, (renderClip() || {}).duration, rcfg.duration, audioEnd());
+const camBackground = () => scene.background.set(camView ? rcfg.background : 0x15171b);
+const lightsFor = () => applyLighting(lights, rcfg);
+
+function poseAtTime(t) { // pose the animation and the camera at timeline time t
+  const c = renderClip(); if (c) sample(c, clipTime(t, c)); else root.updateMatrixWorld(true);
+  applyTrack(dirCam, camKeys, t, resolveNode, rcfg.width / rcfg.height);
+}
+function setCamera(raw) { // validate first, then commit
+  const keys = normalizeKeys(raw); camRaw = raw.map((k) => ({ ...k })); camKeys = keys; syncCamUI(); saveSoon();
+}
+function resetCamera() { camRaw = []; camKeys = []; scn = newScn(); rcfg = { ...RENDER_DEFAULTS }; camView = false; const cb = $('#camview'); if (cb) cb.checked = false; camBackground(); lightsFor(); syncCamUI(); }
+const mergeRaw = (a, b) => { const m = new Map(a.map((k) => [+k.time, k])); b.forEach((k) => m.set(+k.time, k)); return [...m.values()].sort((x, y) => x.time - y.time); };
+
+// viewport: draw the camera's frame, letterboxed to the render aspect
+function drawFrame() {
+  if (!(camView && camKeys.length)) { renderer.render(scene, camera); return; }
+  const W = view.clientWidth, H = view.clientHeight, ar = rcfg.width / rcfg.height;
+  let w = W, h = W / ar; if (h > H) { h = H; w = H * ar; }
+  const x = (W - w) / 2, y = (H - h) / 2;
+  const hide = [tcHelper, grid, ...helpers]; const keep = hide.map((o) => o.visible); hide.forEach((o) => { o.visible = false; });
+  camBackground();
+  renderer.setScissorTest(false); renderer.setViewport(0, 0, W, H); renderer.setClearColor(0x000000, 1); renderer.clear();
+  renderer.setViewport(x, y, w, h); renderer.setScissor(x, y, w, h); renderer.setScissorTest(true);
+  applyTrack(dirCam, camKeys, curTime, resolveNode, ar); fitLens(dirCam, new THREE.Box3().setFromObject(root));
+  renderer.render(scene, dirCam);
+  renderer.setScissorTest(false); renderer.setViewport(0, 0, W, H);
+  hide.forEach((o, i) => { o.visible = keep[i]; });
+}
+
+// what the camera sees through the shot, as an image Claude can check (shadows only appear in the final render)
+function cameraShot(a) {
+  if (!camKeys.length) throw new Error('There is no camera track yet. Call camera_set_keys or camera_orbit first.');
+  const t = a.time != null ? Math.max(0, +a.time) : curTime; const keepT = curTime;
+  const w = Math.min(rcfg.width, 960), h = Math.max(2, Math.round((w * rcfg.height) / rcfg.width / 2) * 2);
+  poseAtTime(t);
+  const hide = [tcHelper, grid, ...helpers]; const keep = hide.map((o) => o.visible); hide.forEach((o) => { o.visible = false; });
+  const bg = scene.background.getHex(); scene.background.set(rcfg.background);
+  const pr = renderer.getPixelRatio(); renderer.setPixelRatio(1); renderer.setSize(w, h, false);
+  let url;
+  try { fitLens(dirCam, new THREE.Box3().setFromObject(root)); renderer.render(scene, dirCam); url = canvas.toDataURL('image/jpeg', 0.85); }
+  finally {
+    renderer.setPixelRatio(pr); resize(); scene.background.set(bg); hide.forEach((o, i) => { o.visible = keep[i]; });
+    const c = renderClip(); curTime = keepT; if (c) sample(c, clipTime(keepT, c)); syncTime();
+  }
+  return { image: url.split(',')[1], mime: 'image/jpeg', view: 'camera', width: w, height: h, time: t, duration: renderDuration(), note: 'Shadows are drawn only in the final render.' };
+}
+
+/* ---- render package: every saved scene of the project ---- */
+// One zip for the render machine: manifest.json, the engine files of THIS app (so the render uses the very same code),
+// a recipe per scene (assets used, saved rig, keyframes incl. visibility and physics results, camera), the FBX assets and
+// textures those scenes use, and the audio files used by the cues. Only what the scenes use is packed.
+const ENGINE_FILES = ['camtrack.js', 'engine.js', 'rigmath.js', 'scenebuild.js', 'clipmath.js', 'renderer/render.html', 'renderer/render.js', 'renderer/render.mjs', 'renderer/plan.mjs', 'renderer/mux.mjs', 'renderer/status.mjs', 'renderer/package.json'];
+const sceneOff = new Set(); // scenes unticked in the Scenes tab are left out of the render
+const urlBytes = async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(`Cannot read ${u} (${r.status})`); return new Uint8Array(await r.arrayBuffer()); };
+
+async function buildProjectPackage(opt = {}, step = () => {}) {
+  requireProject(); saveProject();
+  const wanted = opt.scenes && opt.scenes.length ? opt.scenes.map(cleanSceneName) : proj.scenes.filter((s) => !sceneOff.has(s));
+  if (!wanted.length) throw new Error('There are no scenes to render. Tick at least one scene in the Scenes tab.');
+  const unknown = wanted.filter((s) => !proj.scenes.includes(s)); if (unknown.length) throw new Error('Unknown scene(s): ' + unknown.join(', '));
+  const fps = rcfg.fps; const ordered = proj.scenes.filter((s) => wanted.includes(s));
+  const projFiles = JSON.parse(native().listProject()); const problems = [], notes = [];
+  const files = {}; const scenesOut = []; const audio = []; const assetRels = new Set(); const cats = new Set(); let start = 0;
+  for (const [i, name] of ordered.entries()) {
+    const dir = `animations/${name}`; const sj = readJson(`${dir}/scene.json`); const before = problems.length;
+    if (!sj) { problems.push(`${name}: no saved data`); continue; }
+    if (!(sj.objects || []).length) problems.push(`${name}: no objects`);
+    if (!(sj.camera || []).length) problems.push(`${name}: no camera keys`);
+    if (sj.physics && sj.physics.stale) problems.push(`${name}: physics is out of date (open the scene and call simulate_physics)`);
+    if (!(sj.duration > 0.04)) problems.push(`${name}: zero length`);
+    if (problems.length > before) continue;
+    const merged = { name: null, duration: 0, fps: 30, loop: false, tracks: {} }; const seen = new Map();
+    for (const f of projFiles.filter((x) => x.path.startsWith(dir + '/') && x.path.endsWith('.anim.json'))) {
+      const d = readJson(f.path); if (!d || !Array.isArray(d.clips)) continue;
+      for (const c of d.clips) (seen.get(c.name) || seen.set(c.name, []).get(c.name)).push(c);
+    }
+    const clipName = (sj.settings && sj.settings.clip && seen.has(sj.settings.clip) ? sj.settings.clip : null) || [...seen.keys()][0] || null;
+    if (clipName) {
+      merged.name = clipName;
+      for (const c of seen.get(clipName)) { for (const [tn, tr] of Object.entries(c.tracks)) { const { src, ...rest2 } = tr; merged.tracks[tn] = rest2; } merged.duration = Math.max(merged.duration, c.duration); merged.fps = c.fps; merged.loop = c.loop; }
+      const other = [...seen.keys()].filter((k) => k !== clipName); if (other.length) notes.push(`${name}: clip(s) ${other.join(', ')} are not rendered (only "${clipName}" plays; set_render_settings clip chooses it)`);
+    }
+    const frames = Math.max(1, Math.round(sj.duration * fps)); const id = `${String(i + 1).padStart(3, '0')}_${name}`;
+    const recipe = { format: 'fbx-animator-scene/1', id, name, duration: sj.duration, settings: sj.settings || {}, objects: (sj.objects || []).map(({ physics, ...o }) => o), clip: clipName ? merged : null, camera: normalizeKeys(sj.camera) };
+    files[`scenes/${id}/scene.json`] = strToU8(JSON.stringify(recipe));
+    for (const o of sj.objects) { assetRels.add(o.asset); cats.add(o.cat); }
+    for (const c of sj.audio || []) audio.push({ file: 'audio/' + c.file, start: +(start / fps + c.start).toFixed(4), volume: c.volume, fade_in: c.fade_in, fade_out: c.fade_out, end: c.end == null ? null : +(start / fps + c.end).toFixed(4), loop: !!c.loop });
+    scenesOut.push({ id, name, path: `scenes/${id}/scene.json`, duration: sj.duration, frames, start_frame: start, shadows: !(sj.settings && sj.settings.shadows === false) });
+    start += frames;
+  }
+  if (problems.length) throw new Error('Cannot render yet: ' + problems.join('; ') + '.');
+  step('Packing assets…');
+  const textures = [];
+  for (const rel of assetRels) {
+    const e = lib.find((x) => x.rel === rel); if (!e) throw new Error(`Asset ${rel} is not in the library any more.`);
+    files['assets/' + rel] = [await extract(e.path), { level: 1 }];
+  }
+  for (const t of texFiles.filter((x) => cats.has(x.cat))) { files['assets/' + t.rel] = [await extract(t.path), { level: 0 }]; textures.push({ path: 'assets/' + t.rel, cat: t.cat, base: t.base }); }
+  for (const f of new Set(audio.map((a) => a.file))) { step('Packing audio…'); files[f] = [await audioBytes(f.slice(6)), { level: 0 }]; }
+  step('Packing engine…');
+  for (const f of ENGINE_FILES) files['engine/' + f] = await urlBytes('./' + f);
+  const manifest = {
+    format: 'fbx-animator-render/2', created: new Date().toISOString(), project: proj.name, job: opt.job || '', three_version: '0.170.0',
+    settings: { width: rcfg.width, height: rcfg.height, fps, background: rcfg.background, shadows: scenesOut.every((s) => s.shadows), ambient_intensity: rcfg.ambient_intensity, sun_intensity: rcfg.sun_intensity, sun_position: rcfg.sun_position },
+    scenes: scenesOut, total_frames: start, audio, textures,
+  };
+  files['manifest.json'] = strToU8(JSON.stringify(manifest));
+  step('Compressing…'); await sleep(20);
+  const zip = zipSync(Object.fromEntries(Object.entries(files).map(([k, v]) => [k, v])));
+  return { zip, manifest, notes };
+}
+
+/* ---- sending the render: GitHub Actions or Kaggle (through the relay) ---- */
+const ghConfig = () => { try { return JSON.parse(localStorage.getItem('gh') || '{}'); } catch { return {}; } };
+let backend = (() => { try { return localStorage.getItem('backend') === 'kaggle' ? 'kaggle' : 'github'; } catch { return 'github'; } })();
+let job = null; // {id, backend, phase: packaging|uploading|dispatched|queued|rendering|joining|done|failed, ...}
+const ACTIVE = ['packaging', 'uploading', 'dispatched', 'queued', 'planning', 'rendering', 'joining'];
+const jobBusy = () => job && ['packaging', 'uploading'].includes(job.phase);
+async function gh(path, opt = {}) {
+  const { repo, token } = ghConfig();
+  const url = path.startsWith('http') ? path : `https://api.github.com${path}`;
+  let r;
+  try { r = await fetch(url, { ...opt, headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opt.headers || {}) } }); }
+  catch (e) { throw new Error(`Could not reach GitHub (${e.message}). Check the connection; "Save package" and the manual steps in the README work if this keeps happening.`); }
+  if (r.status === 204) return null;
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const hint = r.status === 401 ? ' The token is wrong or expired.' : r.status === 403 ? ' The token lacks permission (needs Contents and Actions: read and write on this repository).' : r.status === 404 ? ` Not found: check the repository name "${repo}", and that .github/workflows/render-video.yml exists on its default branch.` : '';
+    throw new Error(`GitHub said ${r.status}: ${body.message || 'error'}.${hint}`);
+  }
+  return body;
+}
+const relayHttp = () => $('#url').value.trim().replace(/\/+$/, '').replace(/^ws/i, 'http');
+async function relayApi(path, opt = {}) {
+  const base = relayHttp(); if (!base) throw new Error('Enter the relay address in the Link tab first.');
+  let r; try { r = await fetch(base + path, { ...opt, headers: { Authorization: 'Bearer ' + $('#token').value.trim(), ...(opt.headers || {}) } }); } catch (e) { throw new Error('Cannot reach the relay: ' + e.message); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.ok === false) throw new Error(j.error || `Relay said ${r.status}`);
+  return j;
+}
+function putWithProgress(url, blob, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest(); x.open('PUT', url); x.setRequestHeader('Content-Type', 'application/zip');
+    x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    x.onload = () => (x.status >= 200 && x.status < 300 ? resolve() : reject(new Error(`Upload to the bucket failed (${x.status}). If this is a CORS error, see docs/relay-storage.md.`)));
+    x.onerror = () => reject(new Error('Upload to the bucket failed (network or CORS). See docs/relay-storage.md.')); x.send(blob);
+  });
+}
+function setJob(patch) { job = { ...job, ...patch }; syncCamUI(); }
+
+async function startRender(o = {}) {
+  if (jobBusy()) throw new Error(`A render is still being sent (${job.phase}).`);
+  requireProject();
+  const be = o.backend === 'kaggle' || o.backend === 'github' ? o.backend : backend;
+  if (be === 'github') { const { repo, token } = ghConfig(); if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '') || !token) throw new Error('Enter the GitHub repository (owner/name) and a token in the Scenes tab first.'); }
+  else { const st = await relayApi('/api/status'); if (!st.kaggle || !st.kaggle.configured) throw new Error('The relay has no Kaggle credentials (KAGGLE_USERNAME / KAGGLE_KEY). See docs/relay-storage.md.'); if (!st.r2 || !st.r2.configured) throw new Error('The relay has no R2 bucket configured. See docs/relay-storage.md.'); }
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+  const id = `${stamp}-${san(o.name || proj.name || 'video').slice(0, 40)}`;
+  job = { id, backend: be, phase: 'packaging', started: new Date().toISOString() }; syncCamUI();
+  (async () => {
+    try {
+      playing = false; updPlay();
+      const { zip, manifest, notes } = await buildProjectPackage({ scenes: o.scenes, job: id }, (m) => setJob({ detail: m }));
+      const mb = +(zip.length / 1048576).toFixed(1);
+      setJob({ phase: 'uploading', package_mb: mb, frames: manifest.total_frames, scenes: manifest.scenes.length, notes, detail: '' });
+      if (be === 'github') {
+        const { repo } = ghConfig();
+        const rel = await gh(`/repos/${repo}/releases`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag_name: `render-${id}`, name: `Render ${id}`, draft: true, body: 'Created by FBX Animator. The finished video is attached here when the workflow ends.' }) });
+        await gh(rel.upload_url.replace(/\{.*$/, '') + '?name=render_package.zip', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: new Blob([zip], { type: 'application/zip' }) });
+        const info = await gh(`/repos/${repo}`);
+        await gh(`/repos/${repo}/actions/workflows/render-video.yml/dispatches`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ref: info.default_branch, inputs: { job: id, release_id: String(rel.id) } }) });
+        setJob({ phase: 'dispatched', release_id: rel.id, release_url: rel.html_url, actions_url: `https://github.com/${repo}/actions/workflows/render-video.yml` });
+        toast('Render sent to GitHub Actions.');
+      } else {
+        const up = await relayApi('/api/jobs/upload-url', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+        await putWithProgress(up.put_url, new Blob([zip], { type: 'application/zip' }), (f) => setJob({ detail: `uploading ${(f * 100).toFixed(0)}%` }));
+        const k = await relayApi('/api/jobs/kaggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+        setJob({ phase: 'queued', kaggle_url: k.url, detail: '' });
+        toast('Render sent to Kaggle.');
+      }
+      pollJob();
+    } catch (err) { setJob({ phase: 'failed', error: err.message }); toast(err.message); }
+  })();
+  return { started: true, job: id, backend: be, note: 'Packing every saved scene and uploading in the background. Call render_status to follow it; the finished video appears in the Videos tab.' };
+}
+async function renderStatus() {
+  if (!job) return { phase: 'idle', note: 'No render has been started since the app opened.' };
+  if (ACTIVE.includes(job.phase) && !['packaging', 'uploading'].includes(job.phase)) {
+    const patch = {};
+    if (job.backend === 'github') {
+      try {
+        const { repo } = ghConfig();
+        const runs = await gh(`/repos/${repo}/actions/workflows/render-video.yml/runs?event=workflow_dispatch&per_page=20`);
+        const run = (runs.workflow_runs || []).find((r) => (r.display_title || r.name) === `Render ${job.id}`);
+        if (run) { patch.run_url = run.html_url; if (run.status === 'in_progress' && job.phase !== 'done') patch.phase = 'rendering'; if (run.status === 'completed') { patch.phase = run.conclusion === 'success' ? 'done' : 'failed'; if (run.conclusion !== 'success') patch.error = `The workflow ended with "${run.conclusion}". Open run_url for the log.`; } }
+      } catch (err) { patch.poll_error = err.message; }
+    }
+    try { // the render machines report progress to the bucket; the relay reads it
+      const j = (await relayApi('/api/jobs')).jobs.find((x) => x.id === job.id);
+      if (j) { patch.remote = { phase: j.phase, message: j.message, chunks_done: j.chunks_done, chunks_total: j.chunks_total }; if (job.backend === 'kaggle' || !patch.phase) { if (['planning', 'rendering', 'joining', 'uploading', 'queued'].includes(j.phase)) patch.phase = j.phase; else if (j.phase === 'done' || j.phase === 'failed') patch.phase = j.phase; } if (j.phase === 'failed') patch.error = j.message || 'The render failed.'; if (j.phase === 'done') patch.video_key = j.video_key; }
+    } catch { /* relay not connected: GitHub status alone is fine */ }
+    if (job.backend === 'github' && patch.phase === 'done' && job.release_id) {
+      try { const rel = await gh(`/repos/${ghConfig().repo}/releases/${job.release_id}`); const v = (rel.assets || []).find((x) => x.name.endsWith('.mp4')); if (v) patch.video = { name: v.name, size_mb: +(v.size / 1048576).toFixed(1) }; } catch {}
+    }
+    if (Object.keys(patch).length) setJob(patch);
+    if (patch.phase === 'done' || patch.phase === 'failed') refreshVideos().catch(() => {});
+  }
+  return { ...job };
+}
+let pollTimer = 0;
+function pollJob() { clearTimeout(pollTimer); if (job && ACTIVE.includes(job.phase)) pollTimer = setTimeout(() => renderStatus().finally(pollJob), 15000); }
+
+/* ---- Scenes tab ---- */
+function syncScenesUI() {
+  const el = $('#scenelist'); if (!el) return; el.textContent = '';
+  if (!proj) { el.innerHTML = '<p class="empty">Open a zip or a folder to work in scenes.</p>'; return; }
+  if (!proj.scenes.length) { el.innerHTML = '<p class="empty">No scenes yet. Ask Claude to begin_scene, or type a name below.</p>'; }
+  proj.scenes.forEach((name, i) => {
+    const info = sceneInfo(name); const r = document.createElement('div'); r.className = 'item scene' + (info.current ? ' cur' : '');
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !sceneOff.has(name); cb.title = 'Include in the render'; cb.onchange = () => { cb.checked ? sceneOff.delete(name) : sceneOff.add(name); };
+    const n = document.createElement('span'); n.className = 'nm';
+    n.textContent = `${i + 1}. ${name}`;
+    const meta = document.createElement('span'); meta.className = 'sz';
+    meta.textContent = info.missing ? 'no data' : `${info.objects} obj · ${(info.duration || 0).toFixed(1)} s · ${info.camera_keys} cam${info.audio_cues ? ' · ' + info.audio_cues + ' audio' : ''}${info.physics_stale ? ' · physics stale' : ''}`;
+    r.append(cb, n, meta);
+    const btn = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = () => runBusy(b, fn).then(syncScenesUI); r.appendChild(b); };
+    if (!info.current) btn('Open', async () => { await openScene(name); });
+    btn('Delete', async () => { if (confirm(`Delete scene "${name}" and its animation files?`)) deleteScene(name); });
+    el.appendChild(r);
+  });
+  const total = proj.scenes.filter((s) => !sceneOff.has(s)).reduce((a, s) => a + (sceneInfo(s).duration || 0), 0);
+  const sum = $('#scenesum'); if (sum) sum.textContent = proj.scenes.length ? `${proj.scenes.length} scene${proj.scenes.length === 1 ? '' : 's'}; ticked: ${(total / 60).toFixed(1)} min, ${Math.round(total * rcfg.fps)} frames at ${rcfg.width}×${rcfg.height}, ${rcfg.fps} fps.` : '';
+}
+function syncAudioUI() { const e = $('#audiosum'); if (e) e.textContent = audioFiles.size ? `Audio pack: ${audioFiles.size} file${audioFiles.size === 1 ? '' : 's'}.` : 'No audio pack opened.'; }
+
+/* ---- Camera tab + render status ---- */
+function syncCamUI() {
+  const set = (id, v) => { const e = $(id); if (e && document.activeElement !== e) e.value = v; };
+  set('#rw', rcfg.width); set('#rh', rcfg.height); set('#rfps', rcfg.fps); set('#rdur', rcfg.duration || '');
+  const dur = renderDuration();
+  const sum = $('#camsum'); if (!sum) return;
+  sum.textContent = camKeys.length ? `${camKeys.length} camera key${camKeys.length === 1 ? '' : 's'} · ${dur.toFixed(1)} s · ${rcfg.width}×${rcfg.height} at ${rcfg.fps} fps` : 'No camera track yet. Ask Claude to set the shots.';
+  const ct = $('#camtime'); ct.max = dur || 1; ct.value = curTime;
+  const el = $('#camkeys'); el.textContent = '';
+  camKeys.forEach((k) => { const b = document.createElement('button'); b.textContent = k.t.toFixed(1) + (k.cut ? ' cut' : ''); b.onclick = () => { playing = false; updPlay(); seek(k.t); }; el.appendChild(b); });
+  const js = $('#jobmsg'); if (!js) return;
+  const rm = job && job.remote && job.remote.chunks_total ? ` · ${job.remote.chunks_done || 0}/${job.remote.chunks_total} parts` : '';
+  js.textContent = !job ? '' : job.phase === 'failed' ? `Render failed: ${job.error}` : `Render ${job.id} (${job.backend}): ${job.phase}${job.detail ? ' ' + job.detail : ''}${job.package_mb ? ` · package ${job.package_mb} MB` : ''}${rm}${job.phase === 'done' ? ' · open the Videos tab' : ''}`;
+  const jl = $('#joblink'); const href = job && (job.backend === 'kaggle' ? job.kaggle_url : job.run_url || job.actions_url); jl.hidden = !href; if (href) { jl.href = href; jl.textContent = job.backend === 'kaggle' ? 'Open the Kaggle notebook' : 'Open the run on GitHub'; }
+}
+
+/* ---- Videos tab: the bucket, through the relay ---- */
+async function refreshVideos() {
+  const list = $('#vidlist'); if (!list) return;
+  const msg = $('#vidmsg');
+  try {
+    const [v, j] = await Promise.all([relayApi('/api/videos'), relayApi('/api/jobs').catch(() => ({ jobs: [] }))]);
+    msg.textContent = v.videos.length ? '' : 'No videos in the bucket. Finished renders appear here and are deleted after 2 days.';
+    list.textContent = '';
+    for (const x of v.videos) {
+      const r = document.createElement('div'); r.className = 'item vid';
+      const left = Math.max(0, (new Date(x.expires_at) - Date.now()) / 3600000);
+      const n = document.createElement('span'); n.className = 'nm'; n.textContent = x.name;
+      const m = document.createElement('span'); m.className = 'sz'; m.textContent = `${(x.size / 1048576).toFixed(1)} MB · deleted in ${left >= 1 ? Math.round(left) + ' h' : '<1 h'}`;
+      r.append(n, m);
+      const btn = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = () => runBusy(b, fn).then(refreshVideos).catch(() => {}); r.appendChild(b); };
+      btn('Download', async () => { const u = await relayApi('/api/videos/url?key=' + encodeURIComponent(x.key)); if (window.Android && window.Android.downloadFile) { window.Android.downloadFile(u.url, u.filename); toast('Downloading to your Downloads folder…'); } else window.open(u.url, '_blank', 'noopener'); });
+      btn('Play', async () => { const u = await relayApi('/api/videos/url?inline=1&key=' + encodeURIComponent(x.key)); if (window.Android && window.Android.openUrl) window.Android.openUrl(u.url); else window.open(u.url, '_blank', 'noopener'); });
+      btn('Delete', async () => { if (confirm(`Delete ${x.name} from the bucket?`)) await relayApi('/api/videos?key=' + encodeURIComponent(x.key), { method: 'DELETE' }); });
+      list.appendChild(r);
+    }
+    const jobs = $('#vidjobs'); jobs.textContent = '';
+    for (const x of j.jobs.filter((q) => ACTIVE.includes(q.phase) || q.phase === 'failed').slice(0, 6)) {
+      const p = document.createElement('p'); p.className = 'hint'; p.textContent = `${x.id} (${x.backend}): ${x.phase}${x.chunks_total ? ` ${x.chunks_done || 0}/${x.chunks_total} parts` : ''}${x.message ? ' · ' + x.message : ''}`; jobs.appendChild(p);
+    }
+  } catch (err) { list.textContent = ''; msg.textContent = err.message; }
+}
+
+$('#joblink').addEventListener('click', (e) => { e.preventDefault(); const u = e.currentTarget.href; if (window.Android && window.Android.openUrl) window.Android.openUrl(u); else window.open(u, '_blank', 'noopener'); });
+$('#camview').addEventListener('change', (e) => {
+  if (e.target.checked && !camKeys.length) { e.target.checked = false; return toast('There is no camera track yet.'); }
+  camView = e.target.checked; camBackground();
+  if (camView) { const c = renderClip(); if (c) { activeClip = c.name; syncAnimUI(); } lightsFor(); }
+  seek(curTime);
+});
+$('#camtime').addEventListener('input', (e) => { playing = false; updPlay(); seek(parseFloat(e.target.value)); });
+['rw', 'rh', 'rfps', 'rdur'].forEach((id) => $('#' + id).addEventListener('change', () => {
+  try {
+    const before = [rcfg.width, rcfg.height];
+    rcfg = cleanSettings({ width: $('#rw').value, height: $('#rh').value, fps: $('#rfps').value, duration: $('#rdur').value || 0 }, rcfg);
+    if (+$('#rw').value > rcfg.width || +$('#rh').value > rcfg.height) toast(`Renders are capped at 720p: using ${rcfg.width}×${rcfg.height}.`);
+    void before;
+  } catch (err) { toast(err.message); }
+  syncCamUI(); saveSoon();
+}));
+{ const g = ghConfig(); $('#ghrepo').value = g.repo || ''; $('#ghtoken').value = g.token || ''; }
+['ghrepo', 'ghtoken'].forEach((id) => $('#' + id).addEventListener('change', () => {
+  try { localStorage.setItem('gh', JSON.stringify({ repo: $('#ghrepo').value.trim(), token: $('#ghtoken').value.trim() })); } catch {}
+}));
+function syncBackendUI() {
+  document.querySelectorAll('#backend button').forEach((b) => b.classList.toggle('on', b.dataset.backend === backend));
+  const gh = $('#ghfields'); if (gh) gh.hidden = backend !== 'github';
+}
+$('#backend').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; backend = b.dataset.backend; try { localStorage.setItem('backend', backend); } catch {} syncBackendUI(); });
+syncBackendUI();
+$('#renderbtn').addEventListener('click', () => { $('#ghrepo').dispatchEvent(new Event('change')); startRender({}).catch((err) => toast(err.message)); });
+$('#pkgbtn').addEventListener('click', async () => {
+  try {
+    toast('Packing…'); const { zip, manifest } = await buildProjectPackage({}, (m) => setStatus(m));
+    if (window.Android && window.Android.saveFile) window.Android.saveFile('render_package.zip', b64(zip));
+    else { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([zip], { type: 'application/zip' })); a.download = 'render_package.zip'; a.click(); }
+    toast(`Package saved (${(zip.length / 1048576).toFixed(1)} MB, ${manifest.scenes.length} scene(s)).`);
+  } catch (err) { toast(err.message); }
+});
+$('#addscene').addEventListener('click', () => { try { const r = beginScene($('#newscene').value); $('#newscene').value = ''; toast('Scene started: ' + r.scene); syncScenesUI(); } catch (err) { toast(err.message); } });
+$('#audiobtn').addEventListener('click', () => $('#audioin').click());
+$('#audioin').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) openAudioZip(f).catch((err) => toast(err.message)); e.target.value = ''; });
+$('#vidrefresh').addEventListener('click', () => refreshVideos());
+syncAudioUI();
+
+function camera_summary() {
+  const r = (a) => a.map((x) => +x.toFixed(3));
+  return {
+    keys: camKeys.map((k) => ({ time: k.t, position: r(k.position), ...(k.position_node ? { position_node: k.position_node } : {}), ...(k.look_at_node ? { look_at_node: k.look_at_node, look_offset: r(k.look_offset) } : { look_at: r(k.look_at) }), fov: k.fov, roll: k.roll, ease: k.ease, ...(k.cut ? { cut: true } : {}) })),
+    length_seconds: +renderDuration().toFixed(3), settings: rcfg, clip: (renderClip() || {}).name || null,
+  };
+}
+
 /* ------------------------------------------------------------------ commands from Claude */
+/* ------------------------------------------------------------------ physics: collider shells + rigid bodies
+   Every object gets a slightly bigger transparent copy of its own mesh (the collider shell) and a rigid body. simulate_physics runs
+   Rapier over the scene: colliders cannot pass through each other, dynamic bodies react to hits, and the result is written into the
+   keyframes (the keys you authored are kept in track.src so you can edit and simulate again, or undo with clear_physics_bake). */
+const PH_KEYS = ['mode', 'collider', 'mass', 'friction', 'restitution', 'linear_damping', 'angular_damping', 'accel', 'release_at', 'velocity', 'margin', 'lock_rotation'];
+const topName = (n) => { const o = find(n); const t = topOf(o); const r = rigs.find((x) => x.armature === t.name); return r ? r.object : t.name; };
+const hipsOf = (name) => { const rg = rigs.find((r) => r.object === name); const b = rg && rg.bones.find((x) => x.standard === 'Hips'); return b ? nodes.get(b.node) || null : null; };
+const physObjects = () => { const arm = new Set(rigs.map((r) => r.armature)); return root.children.filter((o) => !arm.has(o.name) && hasMesh(o) && lib.find((x) => x.node === o.name)); };
+
+function disposeShell(name) {
+  const s = shells.get(name); if (s) { scene.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh.material.dispose(); shells.delete(name); }
+  colData.delete(name);
+}
+function disposeAllShells() { [...shells.keys()].forEach(disposeShell); colData.clear(); }
+
+/** Copy the object's meshes (in its own frame, at world scale), push the copy out by a margin, show it as a transparent shell. */
+function buildShell(o) {
+  disposeShell(o.name);
+  const cfg = scn.physics[o.name] || {}; if (cfg.collider === false) return null;
+  root.updateMatrixWorld(true);
+  const wp = new V3(), wq = new Q(), ws = new V3(); o.matrixWorld.decompose(wp, wq, ws);
+  const inv = new THREE.Matrix4().compose(wp, wq, new V3(1, 1, 1)).invert();
+  const pos = [], idx = []; let base = 0; const v = new V3();
+  o.traverse((m) => {
+    if (!m.isMesh || !m.geometry || !m.geometry.attributes.position) return;
+    const pa = m.geometry.attributes.position, mt = new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld);
+    for (let i = 0; i < pa.count; i++) { v.fromBufferAttribute(pa, i).applyMatrix4(mt); pos.push(v.x, v.y, v.z); }
+    if (m.geometry.index) for (const i of m.geometry.index.array) idx.push(base + i); else for (let i = 0; i < pa.count; i++) idx.push(base + i);
+    base += pa.count;
+  });
+  if (!pos.length) return null;
+  const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+  for (let i = 0; i < pos.length; i += 3) for (let a = 0; a < 3; a++) { lo[a] = Math.min(lo[a], pos[i + a]); hi[a] = Math.max(hi[a], pos[i + a]); }
+  const size = [0, 1, 2].map((a) => hi[a] - lo[a]); const maxDim = Math.max(...size, 1e-6);
+  const margin = cfg.margin != null ? cfg.margin : autoMargin(maxDim);
+  const shell = inflateMesh(Float32Array.from(pos), Uint32Array.from(idx), margin);
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(shell.positions, 3)); g.setIndex(new THREE.BufferAttribute(shell.index, 1));
+  const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x40c8ff, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide }));
+  mesh.matrixAutoUpdate = false; mesh.frustumCulled = false; mesh.visible = showCol; mesh.name = '__collider_' + o.name; mesh.raycast = () => {};
+  scene.add(mesh); shells.set(o.name, { mesh });
+  colData.set(o.name, { positions: shell.positions, index: shell.index, size, maxDim, margin, volume: size[0] * size[1] * size[2] });
+  return colData.get(o.name);
+}
+function ensureShells() { for (const o of physObjects()) if (!colData.has(o.name) && (scn.physics[o.name] || {}).collider !== false) { try { buildShell(o); } catch (err) { log('collider failed for ' + o.name + ': ' + err.message); } } }
+
+// The shell follows its object; for a rigged character it also follows the hips sideways (that is where the body really is).
+const _hv = new V3();
+function bodyFrame(o, name, out) { // writes position into out.p and rotation into out.q (world)
+  const wp = new V3(), wq = new Q(), ws = new V3(); o.updateWorldMatrix(true, false); o.matrixWorld.decompose(wp, wq, ws);
+  const h = hipsOf(name);
+  if (h) {
+    h.updateWorldMatrix(true, false); const now = h.getWorldPosition(new V3()); const r = rest.get(h.name);
+    const restW = r ? new V3().fromArray(r.p).applyMatrix4(h.parent.matrixWorld) : now; wp.x += now.x - restW.x; wp.z += now.z - restW.z;
+  }
+  out.p = wp; out.q = wq; return out;
+}
+function syncShells() {
+  if (!showCol || !shells.size) return;
+  for (const [name, s] of shells) {
+    const o = nodes.get(name); if (!o) continue; const f = bodyFrame(o, name, {});
+    s.mesh.matrix.compose(f.p, f.q, new V3(1, 1, 1)); s.mesh.matrixWorldNeedsUpdate = true; s.mesh.visible = o.visible;
+  }
+}
+$('#showcol').addEventListener('change', (e) => { showCol = e.target.checked; shells.forEach((s) => { s.mesh.visible = showCol; }); });
+
+/* --- effective settings */
+const ownedTracks = (name) => {
+  const c = getClip(); const rg = rigs.find((r) => r.object === name); const out = []; const want = new Set();
+  const o = nodes.get(name); if (o) o.traverse((n) => want.add(n.name));
+  const arm = rg && nodes.get(rg.armature); if (arm) arm.traverse((n) => want.add(n.name));
+  for (const n of want) if (c.tracks[n]) out.push([n, c.tracks[n]]);
+  return out;
+};
+const authored = (tr, k) => (tr.src && tr.src[k]) || tr[k];
+function effective(name) {
+  const cfg = scn.physics[name] || {}; const d = colData.get(name); const rg = rigs.find((r) => r.object === name);
+  const tracks = ownedTracks(name); const e = lib.find((x) => x.node === name);
+  const moves = tracks.some(([, tr]) => authored(tr, 'p').length > 1 || authored(tr, 'q').length > 1);
+  const blinks = tracks.some(([, tr]) => (tr.v || []).some((k) => k[1] === 0));
+  const mode = cfg.mode || (moves ? 'driven' : blinks ? 'kinematic' : 'static');
+  const isChar = !!rg || (e && e.kind === 'character'); const upm = unitsPerMeter();
+  const vol = d ? d.volume / (upm * upm * upm) : 0.1;
+  return {
+    mode, collider: cfg.collider !== false, isChar,
+    mass: cfg.mass ?? (isChar ? 75 : Math.min(5000, Math.max(0.5, +(300 * vol).toFixed(2)))),
+    friction: cfg.friction ?? 0.6, restitution: cfg.restitution ?? 0.1,
+    linear_damping: cfg.linear_damping ?? 0.05, angular_damping: cfg.angular_damping ?? 0.3,
+    accel: cfg.accel ?? (isChar ? 40 : 60), release_at: cfg.release_at ?? 0, velocity: cfg.velocity || [0, 0, 0],
+    margin: d ? d.margin : cfg.margin ?? null, lock_rotation: !!cfg.lock_rotation,
+  };
+}
+function unitsPerMeter() {
+  if (scn.world && scn.world.units_per_meter) return scn.world.units_per_meter;
+  const chars = [...colData.entries()].filter(([n]) => { const e = lib.find((x) => x.node === n); return e && e.kind === 'character'; });
+  const dims = (chars.length ? chars : [...colData.entries()]).map(([, d]) => (chars.length ? d.size[1] : d.maxDim)).sort((a, b) => a - b);
+  if (!dims.length) return 1; const m = dims[Math.floor(dims.length / 2)];
+  return m > (chars.length ? 20 : 30) ? 100 : 1; // a 1.8-high person measured in cm is ~180; in metres ~1.8
+}
+
+/* --- the simulation */
+async function simulatePhysics(a = {}) {
+  const c = getClip(); const fps = Math.max(1, rcfg.fps || 30);
+  const from = Math.max(0, +a.from || 0); const to = Math.max(from + 1 / fps, a.to != null ? +a.to : Math.max(c.duration, from + 1 / fps));
+  const F = Math.round((to - from) * fps); if (F > 60 * 600) throw new Error('That range is too long to simulate in one go (limit 10 minutes); use from/to.');
+  ensureShells(); const objs = physObjects().filter((o) => colData.has(o.name));
+  if (!objs.length) throw new Error('No objects with colliders.');
+  setStatus('Loading physics engine…'); const R = await loadRapier();
+  const upm = unitsPerMeter(); const W = scn.world || {};
+  // the animator's own keys drive the targets (never the previous bake)
+  const author = { tracks: Object.fromEntries(Object.entries(c.tracks).map(([n, tr]) => [n, { ...tr, p: authored(tr, 'p'), q: authored(tr, 'q') }])) };
+  restPose();
+  const info = objs.map((o) => {
+    const eff = effective(o.name), d = colData.get(o.name), h = hipsOf(o.name);
+    return { o, eff, d, h, name: o.name, tg: { p: new Float64Array(3 * (F + 1)), q: new Float64Array(4 * (F + 1)), vis: new Uint8Array(F + 1) }, hipsLocal: h ? new Float64Array(3 * (F + 1)) : null, ref: {} };
+  }).filter((x) => x.eff.collider);
+  for (let f = 0; f <= F; f++) {
+    sample(author, from + f / fps);
+    for (const x of info) {
+      bodyFrame(x.o, x.name, x.ref); x.ref.p.toArray(x.tg.p, 3 * f); x.ref.q.toArray(x.tg.q, 4 * f); x.tg.vis[f] = x.o.visible ? 1 : 0;
+      if (x.h) x.h.position.toArray(x.hipsLocal, 3 * f);
+      if (f === 0 && x.h) { x.h.parent.updateWorldMatrix(true, false); x.toLocal = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().copy(x.h.parent.matrixWorld).invert()); }
+    }
+    if (f % 200 === 0) { setStatus(`Physics: reading poses ${Math.round((100 * f) / F)}%`); await new Promise((r) => setTimeout(r, 0)); }
+  }
+  const bodies = info.map((x) => {
+    const pts = x.eff.isChar ? coreOnly(x.d.positions) : x.d.positions;
+    return { name: x.name, mode: x.eff.mode, mass: x.eff.mass, friction: x.eff.friction, restitution: x.eff.restitution, linear_damping: x.eff.linear_damping, angular_damping: x.eff.angular_damping,
+      accel: x.eff.accel, lock_rotation: x.eff.lock_rotation || x.eff.isChar, release_at: x.eff.release_at || 0, velocity: x.eff.velocity,
+      shape: x.eff.mode === 'static' ? { type: 'trimesh', positions: x.d.positions, index: x.d.index } : { type: 'hull', points: pts }, targets: x.tg };
+  });
+  setStatus('Physics: simulating…'); await new Promise((r) => setTimeout(r, 20));
+  const res = simulate(R, { upm, gravity: W.gravity ?? 9.81, fps, from, to, substeps: 4, floor: W.floor_y ?? null, bodies });
+  // write the result into the keyframes
+  const tolP = 0.002 * upm, tolQ = 0.002; let written = 0;
+  const put2 = (node, k, keys, tol) => {
+    const tr = (c.tracks[node] ??= { p: [], q: [], s: [], v: [], m: {} }); tr.src ??= {}; if (!tr.src[k]) tr.src[k] = tr[k].map((x) => x.slice());
+    const before = tr.src[k].filter((x) => x[0] < from - 1e-6), after = tr.src[k].filter((x) => x[0] > to + 1e-6);
+    tr[k] = [...before, ...reduceKeys(keys, k === 'q' ? 'q' : 'p', tol), ...after]; written++;
+  };
+  for (const x of info) {
+    if (x.eff.mode === 'static' || x.eff.mode === 'kinematic') continue;
+    const out = res.bodies[x.name]; const kp = [], kq = [], kh = [];
+    for (let f = 0; f <= F; f++) {
+      const t = +(from + f / fps).toFixed(4);
+      if (x.h) {
+        const d = new V3(out.p[3 * f] - x.tg.p[3 * f], 0, out.p[3 * f + 2] - x.tg.p[3 * f + 2]).applyMatrix3(x.toLocal);
+        kh.push([t, x.hipsLocal[3 * f] + d.x, x.hipsLocal[3 * f + 1] + d.y, x.hipsLocal[3 * f + 2] + d.z]);
+      } else {
+        kp.push([t, out.p[3 * f], out.p[3 * f + 1], out.p[3 * f + 2]]); kq.push([t, out.q[4 * f], out.q[4 * f + 1], out.q[4 * f + 2], out.q[4 * f + 3]]);
+      }
+    }
+    if (x.h) put2(x.h.name, 'p', kh, tolP); else { put2(x.name, 'p', kp, tolP); put2(x.name, 'q', kq, tolQ); }
+  }
+  c.duration = Math.max(c.duration, to); scn.baked = true; scn.stale = false;
+  restPose(); syncAnimUI(); seek(Math.min(curTime, c.duration)); saveSoon(); setStatus('Physics done');
+  const bodiesOut = info.map((x) => ({ object: x.name, mode: x.eff.mode, mass: x.eff.mass }));
+  return { simulated: { from, to, frames: F, fps, units_per_meter: upm }, bodies: bodiesOut, tracks_written: written, contacts: res.contacts.map((k) => ({ ...k })).slice(0, 200), contacts_total: res.contacts.length,
+    note: 'Keys written into the animation. Authored keys are kept: edit and call simulate_physics again, or clear_physics_bake to go back.' };
+}
+function clearPhysicsBake() {
+  let n = 0;
+  for (const c of Object.values(clips)) for (const tr of Object.values(c.tracks)) if (tr.src) { for (const k of Object.keys(tr.src)) tr[k] = tr.src[k]; delete tr.src; n++; }
+  scn.baked = false; scn.stale = false; restPose(); syncAnimUI(); seek(curTime); saveSoon();
+  return { restored_tracks: n };
+}
+function getPhysics() {
+  ensureShells();
+  return { baked: scn.baked, stale: scn.stale, world: { gravity: (scn.world || {}).gravity ?? 9.81, units_per_meter: unitsPerMeter(), floor_y: (scn.world || {}).floor_y ?? null },
+    objects: physObjects().map((o) => ({ object: o.name, has_collider: colData.has(o.name), ...effective(o.name), size: colData.has(o.name) ? colData.get(o.name).size.map((v) => +v.toFixed(3)) : null })) };
+}
+function setPhysics(a) {
+  const name = topName(a.node); const cur = { ...(scn.physics[name] || {}) };
+  for (const k of PH_KEYS) { const v = k === 'accel' ? a.drive_accel : a[k]; if (v !== undefined) cur[k] = v; }
+  scn.physics[name] = cur;
+  if (a.collider !== undefined || a.margin !== undefined) { const o = nodes.get(name); if (o) { try { buildShell(o); } catch (err) { log(err.message); } } }
+  return { object: name, ...effective(name), note: 'Call simulate_physics to apply.' };
+}
+function setPhysicsWorld(a) {
+  scn.world = { ...(scn.world || {}) }; for (const k of ['gravity', 'units_per_meter', 'floor_y']) if (a[k] !== undefined) scn.world[k] = a[k];
+  if (a.units_per_meter !== undefined) { for (const o of physObjects()) { try { buildShell(o); } catch { /* keep going */ } } }
+  return { world: { gravity: scn.world.gravity ?? 9.81, units_per_meter: unitsPerMeter(), floor_y: scn.world.floor_y ?? null } };
+}
+
 const commands = {
+  set_physics: (a) => setPhysics(a),
+  set_physics_world: (a) => setPhysicsWorld(a),
+  simulate_physics: (a) => simulatePhysics(a),
+  get_physics: () => getPhysics(),
+  clear_physics_bake: () => clearPhysicsBake(),
   get_hierarchy: (a) => hierarchy(a),
   get_mesh_info: (a) => meshInfo(a.object, a.slices),
   list_library: (a) => {
@@ -748,7 +1633,32 @@ const commands = {
   apply_clip: (a) => applyClip(a),
   set_morph: (a) => setMorph(a),
   reset_pose: () => { restPose(); refreshFields(); return { ok: true }; },
-  set_transform: (a) => { setTransform(a.node, a); refreshFields(); return readTransform(find(a.node)); },
+  set_transform: (a) => {
+    const o = find(a.node); setTransform(a.node, a);
+    if (o.parent === root) rest.set(o.name, { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() }); // placing a top-level object moves its rest pose
+    refreshFields(); return readTransform(o);
+  },
+  set_visibility: (a) => {
+    const c = getClip(a.clip); const o = find(a.node); const t = a.time ?? curTime;
+    const tr = (c.tracks[a.node] ??= { p: [], q: [], s: [], v: [], m: {} }); tr.v ??= [];
+    put(tr.v, [t, a.visible ? 1 : 0]); c.duration = Math.max(c.duration, t); syncAnimUI();
+    return { node: o.name, clip: c.name, visibility_keys: tr.v };
+  },
+  show_between: (a) => {
+    const c = getClip(a.clip); const o = find(a.node);
+    const tr = (c.tracks[a.node] ??= { p: [], q: [], s: [], v: [], m: {} }); tr.v ??= [];
+    showBetween(tr.v, +a.start || 0, a.end == null ? null : +a.end); c.duration = Math.max(c.duration, +a.end || +a.start || 0); syncAnimUI();
+    return { node: o.name, clip: c.name, visibility_keys: tr.v, note: 'Hidden before start' + (a.end != null ? ' and after end' : '') + '. Hidden objects are not drawn and have no collider.' };
+  },
+  begin_scene: (a) => beginScene(a.name),
+  open_scene: (a) => openScene(a.name),
+  list_scenes: () => listScenes(),
+  delete_scene: (a) => deleteScene(a.name),
+  reorder_scenes: (a) => reorderScenes(a.order),
+  list_audio: (a) => listAudio(a),
+  set_audio: (a) => setAudio(a),
+  clear_audio: (a) => { const n = scn.audio.length; scn.audio = a.file ? scn.audio.filter((c) => c.file !== findAudio(a.file)) : []; syncCamUI(); saveSoon(); return { removed: n - scn.audio.length, cues: scn.audio }; },
+  get_scene_audio: () => ({ cues: scn.audio, scene_length: +renderDuration().toFixed(2) }),
   set_keyframe: (a) => {
     const c = getClip(a.clip); if (c.name !== activeClip) { activeClip = c.name; syncAnimUI(); }
     const t = a.time ?? curTime; seek(t, c);
@@ -767,11 +1677,37 @@ const commands = {
   seek: (a) => { const c = getClip(a.clip); activeClip = c.name; seek(a.time, c); return { time: curTime }; },
   play: (a) => { const c = getClip(a.clip); activeClip = c.name; curTime = a.from ?? 0; playing = true; updPlay(); return { playing: c.name }; },
   stop: () => { playing = false; updPlay(); return { stopped: true }; },
+  set_render_settings: (a) => {
+    if (a.clip) getClip(a.clip);
+    rcfg = cleanSettings(a, rcfg); lightsFor(); syncCamUI(); saveSoon();
+    return { settings: rcfg, length_seconds: renderDuration(), frames: Math.round(renderDuration() * rcfg.fps) };
+  },
+  camera_set_keys: (a) => {
+    const incoming = (a.keys || []).map((k) => ({ ...k, time: k.time ?? k.t }));
+    setCamera(a.replace ? incoming : mergeRaw(camRaw, incoming));
+    return camera_summary();
+  },
+  camera_orbit: (a) => {
+    const center = a.center || (a.node ? resolveNode(a.node) : null); if (!center) throw new Error('Give center [x,y,z] or a node name that exists in the scene.');
+    const keys = orbitKeys({ ...a, center, look_at_node: a.look_at_node || a.node });
+    setCamera(a.replace ? keys : mergeRaw(camRaw, keys));
+    return camera_summary();
+  },
+  camera_clear: () => { camRaw = []; camKeys = []; if (camView) { camView = false; $('#camview').checked = false; camBackground(); } syncCamUI(); saveSoon(); return camera_summary(); },
+  camera_get: () => camera_summary(),
+  render_video: (a) => startRender({ name: a.name, scenes: a.scenes, backend: a.backend }),
+  render_status: () => renderStatus(),
+  name_scene: (a) => {
+    const name = setSceneName(a.name);
+    const files = [...proj.written].filter(([rel]) => rel.startsWith('animations/' + name + '/')).map(([rel]) => rel);
+    return { scene: name, folder: 'animations/' + name, files };
+  },
   get_screenshot: (a) => screenshot(a),
   export_animation: async () => exportZip(),
 };
 
 /* ------------------------------------------------------------------ relay link */
+const EDITS = new Set(['add_assets', 'remove_asset', 'auto_rig', 'create_armature', 'apply_clip', 'set_morph', 'reset_pose', 'set_transform', 'set_keyframe', 'clear_keyframes', 'set_clip', 'set_visibility', 'show_between', 'set_physics']);
 let ws = null, wanted = false;
 const logEl = $('#log'); const logLines = [];
 function log(msg) { logLines.push(new Date().toLocaleTimeString() + '  ' + msg); if (logLines.length > 40) logLines.shift(); logEl.textContent = logLines.slice().reverse().join('\n'); }
@@ -782,14 +1718,18 @@ function openSocket() {
   if (ws) { ws.onclose = null; ws.close(); }
   setLink(false, 'Connecting…');
   ws = new WebSocket(`${base}/app?token=${encodeURIComponent(tok)}`);
-  ws.onopen = () => { setLink(true, 'Connected'); log('connected'); };
+  ws.onopen = () => { setLink(true, 'Connected'); log('connected'); refreshVideos().catch(() => {}); };
   ws.onclose = () => { setLink(false, wanted ? 'Reconnecting…' : 'Not connected'); if (wanted) setTimeout(openSocket, 3000); };
   ws.onerror = () => log('connection error');
   ws.onmessage = async (e) => {
     let m; try { m = JSON.parse(e.data); } catch { return; }
     try {
       const fn = commands[m.cmd]; if (!fn) throw new Error('Unknown command ' + m.cmd);
-      const result = await fn(m.args || {}); log(m.cmd + ' ok');
+      let result = await fn(m.args || {}); log(m.cmd + ' ok'); if (EDITS.has(m.cmd)) markDirty(); else saveSoon();
+      if (m.cmd !== 'name_scene' && needsSceneName()) { // ask Claude for a scene name before the animations are filed into a folder
+        const notice = 'ACTION REQUIRED: two or more objects are animated, so the animations will be saved in a scene folder. Call name_scene now with one short, descriptive name for the whole scene (letters, digits, _ or -, no spaces, e.g. Bank_Heist_Lobby). Until then the files stay in animations/.';
+        result = (result && typeof result === 'object' && !Array.isArray(result)) ? { ...result, action_required: notice } : { result, action_required: notice };
+      }
       ws.send(JSON.stringify({ id: m.id, ok: true, result }));
     } catch (err) { log(m.cmd + ' failed: ' + err.message); ws.send(JSON.stringify({ id: m.id, ok: false, error: err.message })); }
   };
@@ -812,11 +1752,18 @@ $('#autorig').addEventListener('click', (e) => runBusy(e.currentTarget, async ()
   let o = selected; while (o.parent && o.parent !== root) o = o.parent;
   const r = autoRig(o.name); toast(`${o.name} rigged (${r.bones.length} bones).`);
 }));
+$('#folderbtn').addEventListener('click', () => {
+  const n = native(); if (!n || !n.pickProjectFolder) return toast('Opening folders needs the Android app or the Windows app.');
+  const r = JSON.parse(n.pickProjectFolder()); if (!r.ok) toast(r.error);
+});
+if (native() && native().pickProjectFolder) $('#folderbtn').hidden = false;
+setProjLabel();
 $('#zipin').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) openZip(f).catch((err) => { setStatus('Failed to load'); toast(err.message); }); e.target.value = ''; });
 $('#tabs').addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b) return;
   document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('on', p.id === 'p-' + b.dataset.tab));
+  if (b.dataset.tab === 'videos') refreshVideos().catch(() => {}); else if (b.dataset.tab === 'scenes') syncScenesUI();
 });
 
 buildTree(); buildLibrary(); syncAnimUI();
@@ -824,9 +1771,9 @@ let last = performance.now();
 renderer.setAnimationLoop((now) => {
   const dt = (now - last) / 1000; last = now;
   if (playing && activeClip) {
-    const c = clips[activeClip]; curTime += dt;
-    if (curTime > c.duration) { if (c.loop) curTime = curTime % (c.duration || 1); else { curTime = c.duration; playing = false; updPlay(); refreshFields(); } }
-    sample(c, curTime); syncTime();
+    const c = clips[activeClip]; const cv = camView && camKeys.length; const end = cv ? renderDuration() : c.duration; curTime += dt;
+    if (curTime > end) { if (!cv && c.loop) curTime = curTime % (c.duration || 1); else { curTime = end; playing = false; updPlay(); refreshFields(); } }
+    sample(c, cv ? clipTime(curTime, c) : curTime); syncTime();
   }
-  orbit.update(); renderer.render(scene, camera);
+  syncShells(); orbit.update(); drawFrame();
 });

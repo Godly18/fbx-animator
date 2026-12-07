@@ -29,8 +29,8 @@
   #toast { position: absolute; left: 10px; right: 10px; bottom: 10px; padding: 8px 12px; background: rgba(20,22,27,.94); border: 1px solid var(--line); border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; }
   #toast.show { opacity: 1; }
   #sheet { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom, 0); }
-  #tabs { display: flex; border-bottom: 1px solid var(--line); }
-  #tabs button { flex: 1; border: 0; border-radius: 0; background: transparent; color: var(--dim); min-height: 40px; border-bottom: 2px solid transparent; }
+  #tabs { display: flex; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+  #tabs button { flex: 1 0 auto; border: 0; border-radius: 0; background: transparent; color: var(--dim); min-height: 40px; border-bottom: 2px solid transparent; }
   #tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
   .pane { display: none; flex: 1; overflow-y: auto; padding: 10px; min-height: 0; }
   .pane.on { display: block; }
@@ -65,6 +65,8 @@
   .chips button { padding: 3px 9px; min-height: 30px; color: var(--key); border-color: var(--key); background: transparent; }
   #log { font-size: 12px; color: var(--dim); white-space: pre-wrap; margin-top: 8px; font-variant-numeric: tabular-nums; }
   .hint { font-size: 12px; color: var(--dim); margin: 0 0 8px; }
+  #namebox { display: flex; gap: 6px; margin-bottom: 8px; }
+  #namebox[hidden] { display: none; }
   .libcat { display: flex; align-items: center; gap: 8px; padding: 8px 4px; font-size: 14px; text-transform: capitalize; border-bottom: 1px solid var(--line); }
   .libcat button { padding: 3px 10px; min-height: 30px; }
   .item { display: flex; align-items: center; gap: 8px; padding: 5px 4px 5px 12px; font-size: 13px; }
@@ -72,6 +74,10 @@
   .item .sz { color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
   .item button { padding: 3px 10px; min-height: 32px; }
   button:disabled { opacity: .5; }
+  .item.scene.cur .nm { color: var(--accent); font-weight: 600; }
+  .item input[type=checkbox] { flex: none; }
+  .item.vid { flex-wrap: wrap; }
+  [hidden] { display: none !important; }
   @media (prefers-reduced-motion: reduce) { #toast { transition: none; } }
 </style>
 <script type="importmap">
@@ -84,6 +90,7 @@
   <strong>FBX Animator</strong>
   <span id="status">No scene loaded</span>
   <button id="loadbtn" class="primary">Open zip</button>
+  <button id="folderbtn" hidden>Open folder</button>
   <button id="exportbtn">Export</button>
   <input id="zipin" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
 </header>
@@ -96,10 +103,18 @@
     <button data-tab="scene">Scene</button>
     <button data-tab="pose">Pose</button>
     <button data-tab="anim">Animate</button>
+    <button data-tab="cam">Camera</button>
+    <button data-tab="scenes">Scenes</button>
+    <button data-tab="videos">Videos</button>
     <button data-tab="link">Link</button>
   </nav>
 
   <div class="pane on" id="p-lib">
+    <p class="hint" id="projmsg"></p>
+    <div id="namebox" hidden>
+      <input id="nameinp" type="text" placeholder="Scene name (Claude normally sets this)" autocomplete="off" style="flex:1">
+      <button id="namebtn">Name scene</button>
+    </div>
     <input id="libq" type="text" placeholder="Search assets" autocomplete="off" style="margin-bottom:8px">
     <div id="libmsg"></div>
     <div id="lib"></div>
@@ -109,6 +124,7 @@
     <div class="row">
       <button id="autorig">Auto-rig selected character</button>
       <label class="chk" style="margin:0"><input type="checkbox" id="skel" checked> Show bones</label>
+      <label class="chk" style="margin:0"><input type="checkbox" id="showcol" checked> Show colliders</label>
     </div>
     <p class="hint">Tap a mesh in the viewport or a name below. Unrigged T-pose characters get the 25-bone humanoid skeleton.</p>
     <div id="tree"></div>
@@ -154,6 +170,48 @@
     </div>
     <div id="keys" class="chips"></div>
     <div class="row"><button id="delkey">Delete key at this time</button></div>
+  </div>
+
+  <div class="pane" id="p-cam">
+    <label class="chk"><input type="checkbox" id="camview"> Look through the camera</label>
+    <p class="hint" id="camsum"></p>
+    <input id="camtime" type="range" min="0" max="1" step="0.01" value="0" aria-label="Camera time">
+    <div id="camkeys" class="chips"></div>
+    <p class="hint">Claude directs the camera with camera_set_keys and camera_orbit. Only what the camera sees is packed and rendered.</p>
+    <div class="fieldgroup" style="grid-template-columns:54px 1fr 54px 1fr">
+      <span>Width</span><input id="rw" type="number" min="64" max="3840" step="2">
+      <span>Height</span><input id="rh" type="number" min="64" max="2160" step="2">
+      <span>FPS</span><input id="rfps" type="number" min="1" max="60" step="1">
+      <span>Length</span><input id="rdur" type="number" min="0" step="0.5" placeholder="auto">
+    </div>
+    <p class="hint">Renders are capped at 720p (1280×720). Rendering itself is started from the Scenes tab.</p>
+  </div>
+
+  <div class="pane" id="p-scenes">
+    <p class="hint">One scene per scene of your script. Claude starts each with begin_scene; everything saves into the scene's folder. Tick the scenes to render.</p>
+    <div id="scenelist"></div>
+    <p class="hint" id="scenesum"></p>
+    <div class="row"><input id="newscene" type="text" placeholder="New scene name" autocomplete="off" style="flex:1"><button id="addscene">Start scene</button></div>
+    <div class="row"><button id="audiobtn">Open audio zip</button><span class="hint" id="audiosum" style="margin:0"></span></div>
+    <input id="audioin" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
+    <hr style="border:0;border-top:1px solid var(--line);margin:10px 0">
+    <p class="hint">Render all ticked scenes into one video (the assets, audio and scene animations with their cameras are packed together).</p>
+    <div class="seg" id="backend"><button data-backend="github">GitHub Actions</button><button data-backend="kaggle">Kaggle</button></div>
+    <div id="ghfields">
+      <p class="hint">GitHub: repository and a token (Contents and Actions: read and write); they stay on this device.</p>
+      <div class="row"><input id="ghrepo" type="text" placeholder="owner/repository" autocapitalize="off" autocomplete="off"></div>
+      <div class="row"><input id="ghtoken" type="password" placeholder="GitHub token" autocomplete="off"></div>
+    </div>
+    <div class="row"><button id="renderbtn" class="primary">Render video</button><button id="pkgbtn">Save package</button></div>
+    <p class="hint" id="jobmsg"></p>
+    <p class="hint"><a id="joblink" href="#" target="_blank" rel="noopener" hidden></a></p>
+  </div>
+
+  <div class="pane" id="p-videos">
+    <div class="row"><button id="vidrefresh">Refresh</button><span class="hint" id="vidmsg" style="margin:0"></span></div>
+    <div id="vidjobs"></div>
+    <div id="vidlist"></div>
+    <p class="hint">Videos live in your Cloudflare bucket and are deleted automatically after 2 days. Connect to the relay in the Link tab to see them.</p>
   </div>
 
   <div class="pane" id="p-link">

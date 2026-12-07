@@ -1,0 +1,9 @@
+{
+  "name": "fbx-animator-render",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Headless renderer: runs the FBX Animator engine in Chromium and encodes the frames with ffmpeg",
+  "type": "module",
+  "scripts": { "render": "node render.mjs" },
+  "dependencies": { "playwright": "1.49.1" }
+}

@@ -11,6 +11,7 @@ android/.kotlin/
 
 # three.js is downloaded by android/setup-three.sh (locally and in CI)
 android/app/src/main/assets/www/lib/three/
+android/app/src/main/assets/www/lib/rapier/
 
 # Node
 node_modules/
@@ -18,3 +19,9 @@ node_modules/
 # OS / editor
 .DS_Store
 Thumbs.db
+
+# desktop (Electron) build output
+desktop/dist/
+
+# headless renderer
+android/app/src/main/assets/www/renderer/node_modules/

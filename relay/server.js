@@ -6,6 +6,7 @@ import { WebSocketServer } from 'ws';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import { registerApi } from './api.js';
 
 const PORT = process.env.PORT || 8080;
 const TOKEN = process.env.TOKEN;
@@ -59,7 +60,7 @@ function call(cmd, args = {}, timeoutMs = 60000) {
 }
 
 /* ---------------------------------------------------------- MCP tools */
-const SLOW = new Set(['add_assets', 'auto_rig', 'apply_clip', 'list_animations', 'suggest_rig', 'create_armature']); // loading FBX on a phone can take a while
+const SLOW = new Set(['add_assets', 'auto_rig', 'apply_clip', 'list_animations', 'suggest_rig', 'create_armature', 'open_scene', 'list_audio', 'set_audio', 'simulate_physics']); // loading FBX on a phone can take a while
 const vec3 = z.tuple([z.number(), z.number(), z.number()]);
 const spaceEnum = z.enum(['local', 'world']).optional().describe('local = relative to the parent node (default). world = scene axes.');
 
@@ -121,6 +122,34 @@ function buildServer() {
     'Pose a node at a time and record a keyframe. The scene is first posed to that time so world-space values are consistent. Any of position/rotation/scale you pass are keyed; with none, the node\'s current pose is keyed. A rest-pose key at t=0 is added automatically. Interpolation is linear (slerp for rotation), so add extra keys for easing.',
     { node: z.string(), time: z.number().min(0).optional().describe('Seconds. Defaults to the app\'s current time.'), clip: z.string().optional(), position: vec3.optional(), rotation: vec3.optional(), quaternion: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(), scale: vec3.optional(), space: spaceEnum });
 
+  // ---- scenes: one per scene of the script; each is saved in its own folder in the project ----
+  tool('begin_scene',
+    'Start a new scene (one per scene of the script) and save the current one. The new scene is empty: add_assets what it needs, animate, direct the camera, add audio. Everything saves automatically into animations/<name>/. When all scenes are done the user presses Render video, which renders every scene in order into one video. Name: letters, digits, _ or -, max 40. If the project has work that is not in a scene yet, call name_scene first.',
+    { name: z.string().min(1).max(60) });
+  tool('open_scene', 'Open a saved scene to continue or fix it (the current scene is saved first). Assets are re-added from the project folder.', { name: z.string() });
+  tool('list_scenes', 'List the scenes in order with object count, length, camera keys, audio cues, physics state, and the total length and frame count of the video.', {});
+  tool('delete_scene', 'Delete a scene and its animation files.', { name: z.string() });
+  tool('reorder_scenes', 'Set the order of the scenes (list every scene exactly once).', { order: z.array(z.string()).min(1) });
+  tool('set_visibility',
+    'Make an object appear or disappear at a time (visibility key; hidden objects are not drawn and have no collider). An object first hidden by a key at its start stays hidden until a visible key. Use this instead of remove_asset when something must come and go inside one scene.',
+    { node: z.string(), visible: z.boolean(), time: z.number().min(0).optional().describe('Seconds on the scene timeline (default: current time)'), clip: z.string().optional() });
+  tool('show_between', 'Show an object only between start and end seconds (hidden before start and after end). end is optional.', { node: z.string(), start: z.number().min(0), end: z.number().min(0).optional(), clip: z.string().optional() });
+  tool('list_audio', 'List the files of the audio pack the user opened (name, size, length in seconds).', { search: z.string().optional(), limit: z.number().int().optional(), probe: z.boolean().optional().describe('false = skip reading lengths (faster)') });
+  tool('set_audio',
+    'Put an audio file on THIS scene\'s timeline: start (seconds from the scene start), volume (0-4, default 1), fade_in/fade_out seconds, optional end (trim) and loop (needs end). The scene is lengthened to cover the audio unless the length is fixed. Cues mix into one soundtrack in the final video.',
+    { file: z.string(), start: z.number().min(0), volume: z.number().min(0).max(4).optional(), fade_in: z.number().min(0).optional(), fade_out: z.number().min(0).optional(), end: z.number().min(0).optional(), loop: z.boolean().optional(), label: z.string().optional() });
+  tool('clear_audio', 'Remove one file\'s cues from this scene, or all cues if file is omitted.', { file: z.string().optional() });
+  tool('get_scene_audio', 'The audio cues of the current scene.', {});
+  tool('set_physics',
+    'Tune an object\'s collider/rigidbody (every object gets one automatically, shown as a slightly bigger transparent copy of its mesh). mode: static (scenery, never moves), driven (default for animated objects: follows your keyframes but is blocked by colliders and pushes dynamic bodies), dynamic (free physics with gravity: falls, gets knocked), kinematic (follows keys exactly, ignores collisions). Also mass, friction, restitution (bounciness), linear_damping, angular_damping, drive_accel (how hard a driven body can push, m/s2), release_at (a driven body becomes dynamic at this time: throw, drop), velocity (initial, for dynamic), collider (false = no collider), margin (shell thickness). Then call simulate_physics.',
+    { node: z.string(), mode: z.enum(['static', 'driven', 'dynamic', 'kinematic']).optional(), collider: z.boolean().optional(), mass: z.number().positive().optional(), friction: z.number().min(0).optional(), restitution: z.number().min(0).max(1.5).optional(), linear_damping: z.number().min(0).optional(), angular_damping: z.number().min(0).optional(), drive_accel: z.number().positive().optional(), release_at: z.number().min(0).optional(), velocity: vec3.optional(), margin: z.number().min(0).optional(), lock_rotation: z.boolean().optional() });
+  tool('set_physics_world', 'Physics world settings for this scene: gravity (m/s2, default 9.81) and units_per_meter (1 if the scene is in metres, 100 if in cm; auto-detected from character height by default) and floor_y (height of an invisible ground plane so dynamic things do not fall forever; leave unset if the scene has its own floor object).', { gravity: z.number().optional(), units_per_meter: z.number().positive().optional(), floor_y: z.number().optional() });
+  tool('simulate_physics',
+    'Run the physics over the scene (or from/to seconds) and write the result into the animation keyframes. Colliders cannot pass through each other; dynamic bodies react to hits according to mass, friction and restitution. Returns the contacts (time, pair, speed) so you can time impact sounds with set_audio. Call it after animating and before the render; editing keys afterwards marks it stale.',
+    { from: z.number().min(0).optional(), to: z.number().min(0).optional() });
+  tool('get_physics', 'Show the collider/rigidbody settings of the objects in the scene and whether the last bake is stale.', {});
+  tool('clear_physics_bake', 'Undo a physics bake: restore the keyframes you authored.', {});
+
   tool('clear_keyframes', 'Remove keyframes for one node, or the whole clip if node is omitted.', { node: z.string().optional(), clip: z.string().optional() });
   tool('set_clip', 'Create or update an animation clip and make it active.', { name: z.string(), duration: z.number().positive().optional(), fps: z.number().int().positive().optional(), loop: z.boolean().optional() });
   tool('list_clips', 'List clips and which nodes have keys.', {});
@@ -129,12 +158,48 @@ function buildServer() {
   tool('stop', 'Stop playback.', {});
   tool('reset_pose', 'Return every node to its rest pose.', {});
 
+  // ---- camera direction and rendering: the app is the render engine, GitHub Actions runs it headless ----
+  const camKey = z.object({
+    time: z.number().min(0).describe('Seconds on the timeline (the same clock as the animation clip)'),
+    position: vec3.describe('Camera position in scene axes (+Y up). With position_node this is an offset from that node.'),
+    position_node: z.string().optional().describe('Follow this node: the camera sits at the node plus position (chase and tracking shots)'),
+    look_at: vec3.optional().describe('Point to aim at. Keep the previous key\'s target if you leave out both look_at and look_at_node.'),
+    look_at_node: z.string().optional().describe('Aim at this animated node or object (a top-level object aims at its centre; use a bone such as Dennis__Head for a precise point)'),
+    look_offset: vec3.optional().describe('Added to the aim point, for example [0,0.5,0]'),
+    fov: z.number().min(1).max(170).optional().describe('Vertical field of view in degrees, default 50; smaller = zoom in'),
+    roll: z.number().optional().describe('Tilt in degrees'),
+    ease: z.enum(['auto', 'linear', 'smooth', 'in', 'out']).optional().describe('How the camera moves from this key to the next. auto (default) = one smooth path through all keys; linear = straight at constant speed; smooth/in/out = ease'),
+    cut: z.boolean().optional().describe('true = arrive at this key instantly (a hard cut) instead of moving from the previous key'),
+  });
+  tool('camera_set_keys',
+    'Direct the camera of the current scene. You control only the camera: objects and lighting stay as they are. Give keys with a time, position, and a target (look_at or look_at_node); the camera moves between keys on a smooth path. A "cut" key makes a hard cut, so several shots are just keys with cut:true. Keys merge by time unless replace:true. Check shots with get_screenshot view:"camera" and a time. The timeline is the animation clip\'s clock. Units are scene units (FBX files are often in cm: check get_hierarchy bounding boxes).',
+    { keys: z.array(camKey).min(1).max(200), replace: z.boolean().optional().describe('Replace the whole camera track instead of merging by time') });
+  tool('camera_orbit',
+    'Add a circular camera move around a point or an object: a 360 reveal, a half turn, a slow arc. Creates keys every ~30 degrees. Angle 0 is the +Z side, 90 the +X side. Merges into the track unless replace:true.',
+    { center: vec3.optional(), node: z.string().optional().describe('Orbit this object instead of a fixed point (its centre now) and keep aiming at it'), radius: z.number().positive(), height: z.number().optional().describe('Camera height above the centre'), start_angle: z.number().optional(), end_angle: z.number().optional(), start_time: z.number().min(0), end_time: z.number().positive(), fov: z.number().min(1).max(170).optional(), look_at_node: z.string().optional(), look_offset: vec3.optional(), replace: z.boolean().optional() });
+  tool('camera_clear', 'Remove the whole camera track.', {});
+  tool('camera_get', 'Return the camera keys, the render settings and the render length.', {});
+  tool('set_render_settings',
+    'Set how the video is rendered: width, height (even numbers, capped at 1280x720: 720p is the maximum), fps (1-60; width/height/fps are project-wide), duration of THIS scene in seconds (0 = as long as the camera track, animation and audio), clip (which animation clip drives the scene; default the active one), background colour (hex), shadows (drawn only in the final render), cull_offscreen (default true: objects the camera never sees are left out of the render), and the fixed lighting (ambient_intensity, sun_intensity, sun_position).',
+    { width: z.number().int().optional(), height: z.number().int().optional(), fps: z.number().int().optional(), duration: z.number().min(0).optional(), clip: z.string().optional(), background: z.string().optional().describe('#rrggbb'), shadows: z.boolean().optional(), cull_offscreen: z.boolean().optional(), ambient_intensity: z.number().min(0).optional(), sun_intensity: z.number().min(0).optional(), sun_position: vec3.optional() });
+  tool('render_video',
+    'Render the whole video: every saved scene in order (or only the scenes listed) is packed with the assets and audio it uses and sent to a render machine: GitHub Actions (renders in parallel chunks, about 20 at once) or Kaggle, as the user chose in the Scenes tab (or pass backend). The finished mp4 is stored in the user\'s Cloudflare bucket for 2 days and shows up in the app\'s Videos tab. Returns at once; poll render_status. Every scene needs objects and camera keys, and physics must not be stale. For a first test render only one short scene.',
+    { name: z.string().optional().describe('Short name for the file'), scenes: z.array(z.string()).optional().describe('Only these scenes (default: all ticked)'), backend: z.enum(['github', 'kaggle']).optional() });
+  tool('render_status', 'Progress of the last render_video: packaging, uploading, queued, planning, rendering (with parts done/total), joining, done or failed.', {});
+
+  tool('name_scene',
+    'Name the scene so its animations can be filed in a folder. When two or more objects are animated, the app saves their files in animations/<scene name>/ and any tool result then contains "action_required" asking you to call this. Choose one short, descriptive name for the whole scene (for example Bank_Heist_Lobby or Rooftop_Chase): letters, digits, _ or -, no spaces, at most 40 characters. The app creates the folder, moves the per-object .anim.json files into it and removes the old copies. Call it again to rename.',
+    { name: z.string().min(1).max(60).describe('Short scene name, e.g. Bank_Heist_Lobby') });
+
   // One approval, many commands: Claude's app asks you to approve every tool call, so a walk cycle
   // of ~100 set_keyframe calls is impractical. batch runs them all in order inside a single call.
   const BATCHABLE = new Set([
     'list_library', 'add_assets', 'remove_asset', 'get_hierarchy', 'get_mesh_info', 'suggest_rig', 'auto_rig',
     'create_armature', 'list_animations', 'apply_clip', 'set_morph', 'reset_pose', 'set_transform', 'set_keyframe',
-    'clear_keyframes', 'set_clip', 'list_clips', 'seek', 'play', 'stop',
+    'clear_keyframes', 'set_clip', 'list_clips', 'seek', 'play', 'stop', 'name_scene',
+    'camera_set_keys', 'camera_orbit', 'camera_clear', 'camera_get', 'set_render_settings', 'render_status',
+    'begin_scene', 'open_scene', 'list_scenes', 'delete_scene', 'reorder_scenes', 'set_visibility', 'show_between', 'list_audio', 'set_audio', 'clear_audio', 'get_scene_audio',
+    'set_physics', 'set_physics_world', 'simulate_physics', 'get_physics', 'clear_physics_bake',
   ]);
   server.tool('batch',
     'Run many commands in order in ONE call, so the user only has to approve once. Use this for animation work: for example set_clip followed by 100 set_keyframe commands. Each item is {tool, args} where tool is any app tool name except get_screenshot (call get_screenshot separately to check the result) and args is exactly what that tool takes. Stops at the first error unless stop_on_error is false. Returns a short per-command status; set return_results to true to get each command\'s full result.',
@@ -146,23 +211,24 @@ function buildServer() {
     async ({ commands, stop_on_error = true, return_results = false }) => {
       const bad = commands.find((c) => !BATCHABLE.has(c.tool));
       if (bad) return fail(new Error(`"${bad.tool}" cannot be used in batch. Allowed: ${[...BATCHABLE].join(', ')}. Call get_screenshot separately.`));
-      const results = []; let failed = 0;
+      const results = []; let failed = 0; let notice = null;
       for (const [i, c] of commands.entries()) {
         try {
           const r = await call(c.tool, c.args || {}, SLOW.has(c.tool) ? 240000 : 60000);
+          if (r && r.action_required) notice = r.action_required;
           results.push(return_results ? { i, tool: c.tool, ok: true, result: r } : { i, tool: c.tool, ok: true });
         } catch (e) {
           failed++; results.push({ i, tool: c.tool, ok: false, error: e.message });
           if (stop_on_error) break;
         }
       }
-      const out = { ran: results.length, of: commands.length, failed, results };
+      const out = { ran: results.length, of: commands.length, failed, results, ...(notice ? { action_required: notice } : {}) };
       return failed ? { isError: true, content: [{ type: 'text', text: JSON.stringify(out) }] } : text(out);
     });
 
   server.tool('get_screenshot',
-    'Render the scene from a fixed camera and return it as an image so you can check rig placement or a pose. Front shows character left on the right of the image.',
-    { view: z.enum(['front', 'side', 'back', 'top', 'persp']).optional(), object: z.string().optional().describe('Frame this object only'), grid: z.boolean().optional() },
+    'Render the scene as an image so you can check rig placement, a pose or a shot. Use view "camera" with a time to see exactly what the final video shows at that moment. Other views use a fixed camera that frames the object where it is NOW. Front shows character left on the right of the image.',
+    { view: z.enum(['front', 'side', 'back', 'top', 'persp', 'camera']).optional().describe('camera = what the directed camera sees at `time` (the framing of the final video, without shadows)'), time: z.number().min(0).optional().describe('Seconds, for view camera'), object: z.string().optional().describe('Frame this object only'), grid: z.boolean().optional() },
     async (args) => {
       try {
         const r = await call('get_screenshot', args);
@@ -176,6 +242,7 @@ function buildServer() {
 /* ---------------------------------------------------------- HTTP */
 const app = express();
 app.use(express.json({ limit: '10mb' }));
+registerApi(app, { token: TOKEN, getPhoneConnected: () => !!phone && phone.readyState === 1, log: (...a) => console.log('[api]', ...a) });
 app.get('/', (_req, res) => res.type('text').send(`fbx-animator relay. Phone ${phone ? 'connected' : 'not connected'}.`));
 // Health check. Async: it probes the phone without blocking other requests, and gives up after 2 s.
 // Public and minimal on purpose: no token, no scene data.

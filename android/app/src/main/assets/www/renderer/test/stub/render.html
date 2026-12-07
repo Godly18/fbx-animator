@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8"><title>stub render page</title>
+<canvas id="c"></canvas>
+<script>
+// Test stub of the page API: draws the global frame number as 16 binary blocks (top row) plus a moving bar.
+(async () => {
+  try {
+    const m = await (await fetch('/manifest.json')).json();
+    const W = m.settings.width, H = m.settings.height;
+    const c = document.getElementById('c'); c.width = W; c.height = H;
+    const x = c.getContext('2d');
+    window.__info = { width: W, height: H, fps: m.settings.fps, total_frames: m.total_frames, gl: 'stub 2d', software: true };
+    window.__load = async (a, b) => ({ scenes: m.scenes.filter((s) => s.start_frame < b && s.start_frame + s.frames > a).map((s) => s.id), objects: {} });
+    window.__frame = async (g) => {
+      x.fillStyle = '#808080'; x.fillRect(0, 0, W, H);
+      for (let i = 0; i < 16; i++) { x.fillStyle = (g >> (15 - i)) & 1 ? '#fff' : '#000'; x.fillRect(i * 16, 0, 16, 16); }
+      x.fillStyle = '#c33'; x.fillRect((g / m.total_frames) * (W - 20), H / 2, 20, 20);
+      x.fillStyle = '#fff'; x.font = '24px sans-serif'; x.fillText('frame ' + g, 10, H - 20);
+      return c.toDataURL('image/png').split(',')[1];
+    };
+    window.__ready = true;
+  } catch (e) { window.__error = String(e); }
+})();
+</script>

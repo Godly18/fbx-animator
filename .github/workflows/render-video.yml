@@ -1,0 +1,264 @@
+name: Render video
+
+# Dispatched by the FBX Animator app. The render package is an asset (render_package.zip) of a DRAFT release.
+# plan -> N parallel chunk renders -> join (concat, audio mix, upload to R2 + attach to the draft release).
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Job id (YYYYMMDDHHMMSS-name)"
+        required: true
+        type: string
+      release_id:
+        description: "Id of the draft release that holds render_package.zip"
+        required: true
+        type: string
+
+run-name: Render ${{ inputs.job }}
+
+permissions:
+  contents: write   # attach the finished mp4 to the draft release
+  actions: read
+
+concurrency:
+  group: render-${{ inputs.job }}
+  cancel-in-progress: false
+
+env:
+  JOB_ID: ${{ inputs.job }}
+  RELEASE_ID: ${{ inputs.release_id }}
+  RENDERER_DIR: pkg/engine/renderer
+  # Cloudflare R2 (all optional: without them every R2 step is skipped)
+  R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  # newer AWS CLIs send checksum headers that R2 rejects
+  AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+  AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+  AWS_DEFAULT_REGION: auto
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total_frames: ${{ steps.plan.outputs.total_frames }}
+      fps: ${{ steps.plan.outputs.fps }}
+      chunks: ${{ steps.plan.outputs.chunks }}
+    steps:
+      - name: Validate job id
+        run: |
+          if ! [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{1,60}$ ]]; then echo "::error::Invalid job id"; exit 1; fi
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then echo "::error::Invalid release id"; exit 1; fi
+
+      - name: Download render_package.zip from the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Draft releases are not reachable by tag, so list the assets by release id.
+          AID=$(gh api --paginate "repos/$REPO/releases/$RELEASE_ID/assets" --jq '.[] | select(.name=="render_package.zip") | .id' | head -n1)
+          if [ -z "$AID" ]; then echo "::error::Release $RELEASE_ID has no asset named render_package.zip"; exit 1; fi
+          # The asset API URL with octet-stream works for drafts; curl drops the token on the redirect to storage.
+          curl -fsSL --retry 4 --retry-delay 3 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            -o render_package.zip "https://api.github.com/repos/$REPO/releases/assets/$AID"
+          ls -l render_package.zip
+          mkdir pkg
+          unzip -q render_package.zip -d pkg
+          test -f pkg/manifest.json
+          test -f "$RENDERER_DIR/plan.mjs"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Status - planning
+        if: env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != ''
+        run: node "$RENDERER_DIR/status.mjs" --job "$JOB_ID" --backend github --phase planning --message "Planning the render" --run-url "$RUN_URL" || true
+
+      - name: Plan chunks
+        id: plan
+        run: node "$RENDERER_DIR/plan.mjs" --manifest pkg/manifest.json --github-output
+
+      - name: Status - rendering
+        if: env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != ''
+        run: |
+          node "$RENDERER_DIR/status.mjs" --job "$JOB_ID" --backend github --phase rendering \
+            --message "Rendering ${{ steps.plan.outputs.chunks }} chunk(s)" \
+            --total-frames "${{ steps.plan.outputs.total_frames }}" --chunks-total "${{ steps.plan.outputs.chunks }}" --chunks-done 0 \
+            --run-url "$RUN_URL" || true
+
+      - name: Upload package for the chunk jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg
+          path: pkg
+          compression-level: 0
+          retention-days: 1
+
+      - name: Status - failed
+        if: failure() && env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != '' && hashFiles('pkg/engine/renderer/status.mjs') != ''
+        run: node "$RENDERER_DIR/status.mjs" --job "$JOB_ID" --backend github --phase failed --message "Planning failed, see the workflow run" --run-url "$RUN_URL" || true
+
+  render:
+    name: Render chunk ${{ matrix.chunk }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg
+          path: pkg
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install renderer dependencies
+        working-directory: pkg/engine/renderer
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm install --no-audit --no-fund --loglevel=error
+
+      - name: Find Chrome and ffmpeg
+        id: tools
+        run: |
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)
+          if [ -z "$CHROME" ]; then
+            echo "No system Chrome, installing Playwright Chromium"
+            (cd pkg/engine/renderer && npx playwright-core install --with-deps chromium)
+          fi
+          echo "chrome=$CHROME" >> "$GITHUB_OUTPUT"
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+          ffmpeg -version | head -n1
+
+      - name: Render frames ${{ matrix.start }} to ${{ matrix.end }}
+        env:
+          CHROME: ${{ steps.tools.outputs.chrome }}
+          K: ${{ matrix.chunk }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+        run: |
+          set -euo pipefail
+          mkdir -p parts
+          ARGS=()
+          if [ -n "$CHROME" ]; then ARGS+=(--chrome-path "$CHROME"); fi
+          node pkg/engine/renderer/render.mjs --package pkg --start "$START" --end "$END" \
+            --out "parts/part-$K.mp4" --gl software --progress-file "parts/progress-$K.json" "${ARGS[@]}"
+          echo "RENDER_SECONDS=$SECONDS" >> "$GITHUB_ENV"
+
+      - name: Upload part
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.chunk }}
+          path: parts/part-${{ matrix.chunk }}.mp4
+          compression-level: 0
+          retention-days: 1
+
+      - name: Chunk marker
+        if: env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != ''
+        env:
+          K: ${{ matrix.chunk }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+        run: node pkg/engine/renderer/status.mjs --job "$JOB_ID" --chunk "$K" --frames "$((END - START))" --seconds "${RENDER_SECONDS:-0}" || true
+
+  join:
+    name: Join and publish
+    needs: [plan, render]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check that every chunk rendered
+        env:
+          RENDER_RESULT: ${{ needs.render.result }}
+        run: |
+          if [ "$RENDER_RESULT" != "success" ]; then
+            echo "::error::Chunk rendering ended with result '$RENDER_RESULT' (failed or cancelled chunks); see the render jobs"
+            exit 1
+          fi
+
+      - name: Download package and parts
+        uses: actions/download-artifact@v4
+        with:
+          path: art
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Status - joining
+        if: env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != ''
+        run: node art/pkg/engine/renderer/status.mjs --job "$JOB_ID" --backend github --phase joining --message "Joining parts and mixing audio" --total-frames "${{ needs.plan.outputs.total_frames }}" --chunks-total "${{ needs.plan.outputs.chunks }}" --chunks-done "${{ needs.plan.outputs.chunks }}" --run-url "$RUN_URL" || true
+
+      - name: Join parts and mix audio
+        env:
+          CHUNKS: ${{ needs.plan.outputs.chunks }}
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+          PARTS=()
+          for k in $(seq 0 $((CHUNKS - 1))); do
+            f="art/part-$k/part-$k.mp4"
+            test -f "$f" || { echo "::error::missing $f"; exit 1; }
+            PARTS+=("$f")
+          done
+          node art/pkg/engine/renderer/mux.mjs --manifest art/pkg/manifest.json --package art/pkg --out "video_$JOB_ID.mp4" --parts "${PARTS[@]}"
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 "video_$JOB_ID.mp4"
+
+      - name: Status - uploading
+        if: env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != ''
+        run: node art/pkg/engine/renderer/status.mjs --job "$JOB_ID" --backend github --phase uploading --message "Uploading the video" --total-frames "${{ needs.plan.outputs.total_frames }}" --chunks-total "${{ needs.plan.outputs.chunks }}" --chunks-done "${{ needs.plan.outputs.chunks }}" --run-url "$RUN_URL" || true
+
+      - name: Upload video to R2
+        id: r2
+        if: env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != '' && env.R2_ACCOUNT_ID != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          aws s3 cp "video_$JOB_ID.mp4" "s3://$R2_BUCKET/videos/$JOB_ID.mp4" \
+            --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" --content-type video/mp4 --only-show-errors
+          echo "key=videos/$JOB_ID.mp4" >> "$GITHUB_OUTPUT"
+
+      - name: Attach video to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 3 --retry-delay 5 -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: video/mp4" \
+            --data-binary "@video_$JOB_ID.mp4" \
+            "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=video_$JOB_ID.mp4" > /dev/null
+          echo "Attached video_$JOB_ID.mp4 to release $RELEASE_ID"
+
+      - name: Status - done
+        if: success() && env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != ''
+        run: |
+          KEY=""; if [ -n "${{ steps.r2.outputs.key }}" ]; then KEY="--video-key ${{ steps.r2.outputs.key }}"; fi
+          node art/pkg/engine/renderer/status.mjs --job "$JOB_ID" --backend github --phase done --message "Video ready" \
+            --total-frames "${{ needs.plan.outputs.total_frames }}" --chunks-total "${{ needs.plan.outputs.chunks }}" --chunks-done "${{ needs.plan.outputs.chunks }}" \
+            $KEY --run-url "$RUN_URL" || true
+
+      - name: Status - failed
+        if: failure() && env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != '' && hashFiles('art/pkg/engine/renderer/status.mjs') != ''
+        env:
+          RENDER_RESULT: ${{ needs.render.result }}
+        run: |
+          node art/pkg/engine/renderer/status.mjs --job "$JOB_ID" --backend github --phase failed \
+            --message "Render failed (chunk jobs: $RENDER_RESULT). See the workflow run." --run-url "$RUN_URL" || true

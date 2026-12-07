@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK and Windows app
 
 on:
   push:
@@ -184,11 +184,86 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  build-windows:
+    name: Build Windows app (installer + portable)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install three.js ${{ env.THREE_VERSION }} into the shared web app
+        shell: bash
+        run: bash android/setup-three.sh
+
+      - name: Verify three.js files are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEST=android/app/src/main/assets/www/lib/three
+          missing=0
+          for f in \
+            build/three.module.js \
+            examples/jsm/controls/OrbitControls.js \
+            examples/jsm/controls/TransformControls.js \
+            examples/jsm/loaders/FBXLoader.js \
+            examples/jsm/loaders/TGALoader.js \
+            examples/jsm/exporters/GLTFExporter.js \
+            examples/jsm/libs/fflate.module.js \
+            examples/jsm/curves/NURBSCurve.js \
+            examples/jsm/curves/NURBSUtils.js \
+            examples/jsm/utils/BufferGeometryUtils.js; do
+            if [ ! -s "$DEST/$f" ]; then
+              echo "::error::Missing three.js file: $DEST/$f"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          grep -q "REVISION = '170'" "$DEST/build/three.module.js" \
+            || { echo "::error::three.module.js is not r170"; exit 1; }
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build Windows installer and portable exe
+        working-directory: desktop
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"   # no code-signing certificate: the exe is unsigned
+        run: |
+          set -euo pipefail
+          # use the Android versionName (padded to x.y.z) so both apps share one version
+          V="$(grep -oE 'versionName *= *"[^"]+"' ../android/app/build.gradle.kts | sed -E 's/.*"([^"]+)"/\1/')"
+          IFS=. read -r a b c <<< "$V"
+          V="${a:-1}.${b:-0}.${c:-0}"
+          echo "Windows app version: $V"
+          npx electron-builder --win --x64 --publish never -c.extraMetadata.version="$V"
+          ls -la dist
+
+      - name: Upload Windows app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fbx-animator-windows
+          path: |
+            desktop/dist/FBX-Animator-Setup-*.exe
+            desktop/dist/FBX-Animator-Portable-*.exe
+          if-no-files-found: ignore
+          retention-days: 30
+
   attach-to-release:
-    name: Attach release APK to GitHub Release
-    # Runs only when a Release is published AND the build job succeeded.
+    name: Attach release APK and Windows app to GitHub Release
+    # Runs only when a Release is published AND both build jobs succeeded.
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -198,6 +273,12 @@ jobs:
         with:
           name: fbx-animator-release-apk
           path: dist
+
+      - name: Download Windows app artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: fbx-animator-windows
+          path: dist-win
 
       - name: Name the file and upload to the Release
         env:
@@ -212,3 +293,4 @@ jobs:
           esac
           mv "$apk" "$out"
           gh release upload "$TAG" "$out" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist-win/*.exe --clobber --repo "$GITHUB_REPOSITORY"

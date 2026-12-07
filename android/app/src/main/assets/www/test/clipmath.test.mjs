@@ -1,0 +1,12 @@
+import * as c from '../clipmath.js';
+import assert from 'node:assert/strict';
+assert.deepEqual(c.lerpKeys([[0,0,0,0],[2,2,4,6]],1),[1,2,3]);
+const q=c.slerpKeys([[0,0,0,0,1],[1,0,Math.SQRT1_2,0,Math.SQRT1_2]],0.5); assert.ok(Math.abs(q[1]-Math.sin(Math.PI/8))<1e-9);
+assert.equal(c.stepKey([[1,0],[3,1],[5,0]],0),0); assert.equal(c.stepKey([[1,0],[3,1],[5,0]],3),1); assert.equal(c.stepKey([[1,0],[3,1],[5,0]],4.9),1); assert.equal(c.stepKey([[1,0],[3,1],[5,0]],5),0);
+assert.equal(c.visibleAt([],2),true); assert.equal(c.visibleAt([[0,0],[5,1]],2),false); assert.equal(c.visibleAt([[0,0],[5,1]],5),true);
+const v=[]; c.showBetween(v,5,8); assert.deepEqual(v,[[0,0],[5,1],[8,0]]);
+const v2=[]; c.showBetween(v2,0,null); assert.deepEqual(v2,[[0,1]]);
+const dense=[]; for(let i=0;i<=30;i++) dense.push([i/30,i*0.1,0,0]); assert.equal(c.reduceKeys(dense,'p',1e-3).length,2);
+const bend=[]; for(let i=0;i<=30;i++) bend.push([i/30,i<15?i*0.1:1.5,0,0]); const r=c.reduceKeys(bend,'p',1e-3); assert.ok(r.length>=3&&r.length<8,r.length);
+const qs=[]; for(let i=0;i<=20;i++){const a=i*0.05; qs.push([i/20,0,Math.sin(a/2),0,Math.cos(a/2)]);} assert.equal(c.reduceKeys(qs,'q',1e-3).length,2);
+console.log('clipmath ok');

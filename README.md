@@ -1,9 +1,12 @@
 # FBX Animator
 
-An Android app whose only job is animation. You open a zip of FBX objects, Claude rigs the unrigged characters and animates everything through transforms (position, rotation, scale, local or world axes), then you export one file that Claude uses to texture, light and render the final mp4.
+An Android app whose only job is animation. You open a zip of FBX objects, Claude rigs the unrigged characters and animates everything through transforms (position, rotation, scale, local or world axes), then Claude directs a camera. The app is also the render engine: GitHub Actions runs the same three.js engine headless, draws only what the camera sees, and encodes the final mp4. No Blender.
 
 ```
-Claude  --MCP (HTTPS)-->  relay (Node)  --WebSocket-->  Android app (WebView + three.js)
+Claude  --MCP (HTTPS)-->  relay (Node)  --WebSocket-->  Android / Windows app (three.js engine)
+                                                             |  render package (scene.glb + camera + settings)
+                                                             v
+                                       GitHub Actions: the same engine in headless Chromium -> ffmpeg -> mp4
 ```
 
 **Status: first build, not yet run on a device.** The JavaScript and relay pass syntax checks and the keyframe maths is tested, but nobody has compiled the Android project or loaded a real FBX through it. Expect a round or two of fixes.
@@ -37,7 +40,7 @@ For testing on your home network you can use `ws://<PC address>:8080`.
 
 ## Build the APK with GitHub Actions (no local build needed)
 
-The workflow in `.github/workflows/build-android.yml` downloads three.js 0.170.0 (`android/setup-three.sh`), then builds a debug APK and a release APK with the Gradle wrapper (Gradle 8.7, Android Gradle Plugin 8.5.2, Java 17). It runs on every push to `main`, whenever a GitHub Release is published, and on demand.
+The workflow in `.github/workflows/build-android.yml` downloads three.js 0.170.0 (`android/setup-three.sh`), then builds a debug APK and a release APK (and, in a second job, the Windows app) with the Gradle wrapper (Gradle 8.7, Android Gradle Plugin 8.5.2, Java 17). It runs on every push to `main`, whenever a GitHub Release is published, and on demand.
 
 **Trigger a build manually**
 
@@ -71,6 +74,23 @@ From the next build the release APK is signed automatically. If `ANDROID_KEYSTOR
 
 The version code is not changed automatically. Edit `versionCode` / `versionName` in `android/app/build.gradle.kts` yourself before a release.
 
+## Saved projects: folders, autosave and Open folder
+
+When you open a zip, the app opens your phone's file manager and asks you to choose (or create) the folder to unpack it into. It unpacks the zip's files there and makes an `animations` folder inside. That folder is the project. As you work (by hand or through Claude) the app saves your animations automatically, one file per object or character:
+
+- one animated object: `animations/<Object>.anim.json`
+- two or more animated objects: they go in a sub-folder named for the whole scene, for example `animations/Bank_Heist_Lobby/Dennis.anim.json` and `animations/Bank_Heist_Lobby/BigTeddy.anim.json`
+
+**Scene folder names come from Claude, not from the objects.** As soon as a second object has animation, the app adds an `action_required` note to the results it sends back to Claude, asking it to call the `name_scene` tool with one short name for the scene. The app then creates `animations/<name>/`, moves every object's file into it and removes the old copies. Until Claude has named the scene (or if you work without Claude) the files stay safely in `animations/`; you can also type a name yourself in the **Name scene** box that appears at the top of the Library tab. Calling `name_scene` again renames the folder.
+
+Each file keeps the clips, the keyframes and the rig, so nothing is lost. To continue later, tap **Open folder** (next to Open zip) and choose the project folder; the app lists its assets, loads the saved characters, rebuilds their rigs and restores the animations. Opening the same zip and choosing the same folder again also restores them. Use **Export** as before to make the glTF zip for other tools.
+
+First use: Android asks you to turn on **All files access** for the app (a settings screen opens once). Without it the app still works but cannot save to your folders. If your zip already contains a folder called `animations` with FBX clips, the saved `.json` files sit next to them. If you cancel the folder picker the zip stays open for this session, but nothing is saved automatically.
+
+## Windows app
+
+The same web app also builds as a Windows program (`desktop/`, Electron). The workflow produces `FBX-Animator-Setup-<version>.exe` (installer) and `FBX-Animator-Portable-<version>.exe`, which you download from Actions → the run → **Artifacts** → `fbx-animator-windows`. Windows SmartScreen may warn because the exe is not code-signed: choose More info → Run anyway. On Windows, opening a zip shows the normal folder dialog (with Make New Folder), and Open folder, autosave, Export and the Link tab work the same way. To try it from source: `bash android/setup-three.sh`, then `cd desktop && npm install && npm start`. It has not been run on Windows yet.
+
 ## Fewer approval prompts, and running in the background
 
 **Approvals.** The "approve this tool call" prompts come from the Claude app, not from this app or the relay, so nothing here can switch them off. Two things reduce them:
@@ -86,17 +106,39 @@ In Claude on the web: Settings → Connectors → Add custom connector, and use 
 
 ## Workflow
 
-1. In the app tap **Open zip**. The app only reads the zip's file list at first, then the **Library** tab shows every FBX grouped by folder (characters, props, bank lobby, vault, street, vehicles, composed scenes, animations). Tap **Add** on what you need, or **Add all** for a folder. Nothing heavy is loaded until you add it, so a 120-file, 38 MB pack is fine on a phone.
+1. In the app tap **Open zip**, then pick the folder to unpack it into. The app only reads the zip's file list at first, then the **Library** tab shows every FBX grouped by folder (characters, props, bank lobby, vault, street, vehicles, composed scenes, animations). Tap **Add** on what you need, or **Add all** for a folder. Nothing heavy is loaded until you add it, so a 120-file, 38 MB pack is fine on a phone.
 2. For an unrigged T-pose character tap **Rig** in the Library row (or select it and use **Auto-rig** in the Scene tab). The app measures the body mesh, builds the pack's 25-bone skeleton (Hips, Spine, Spine1, Spine2, Neck, Head, Jaw, eyes, shoulders, arms, hands, legs, feet, toes), skins every mesh (hair, mask, glasses and so on) and keeps the face blendshapes.
 3. Put the pack's own clips on it: Library → animations → **Clips** on `HumanoidRig_AllClips`, select a rigged character, tap a clip (idle, walk, run, sit, faint, ...). They retarget by bone name and scale to the character's height.
 4. Or tell Claude what to do:
 
    > Use the fbx-animator tools. Call list_library, then add Dennis, Vinnie and the bank_lobby shell, teller_counter and marble_floor. auto_rig both characters and check with a screenshot. Apply the walk clip to Dennis and idle to Vinnie, then make Vinnie turn to look at Dennis at 1.5 s. Add a frown and brow-angry on Vinnie_Body from 1 s to 2 s.
 
-5. Tap **Export** and save `scene_export.zip`.
-6. Start a chat with Claude, upload `scene_export.zip` and any audio, and describe the shot (camera, lighting, effects, length, music). Claude renders the mp4.
+5. Tell Claude about the shot. It sets the camera with `camera_set_keys` / `camera_orbit`, checks the framing with `get_screenshot` (view `camera`, at any time), then calls `render_video`. See **Long videos** below.
+6. (Optional) **Export** still makes `scene_export.zip` (glTF scene + animation sidecar) for use in other tools.
 
 Notes for this pack: characters are placed 2.6 m apart along X when added; composed scenes are ready-made copies of the other assets (adding both a scene and its parts doubles them); the preview images and README in the zip are ignored.
+
+## Long videos: scenes, physics, rendering (up to ~10 minutes, 720p)
+
+**Scenes.** A project is a list of scenes, one per scene of your script. For each scene Claude calls `begin_scene`, adds the objects, animates them, sets the camera (and audio) and the app saves it in `animations/<Scene>/` (`scene.json` plus one `<Object>.anim.json` per object; `animations/project.json` holds the order). Reopening the folder restores everything. `open_scene`, `list_scenes`, `reorder_scenes` and `delete_scene` manage them; the **Scenes** tab shows them. Older single-scene projects still open.
+
+**Objects coming and going.** `set_visibility` (key at a time) and `show_between` (visible from start to end) make an object appear or vanish. Hidden objects are not drawn and have no collider. Because the renderer builds each scene from the app's own recipe and draws exactly the frames it needs, there is no "is it in view" check any more (that check, which could miss objects, was removed on purpose).
+
+**Audio.** Open an audio zip (Scenes tab), then `list_audio` / `set_audio` / `clear_audio` / `get_scene_audio` put sound cues on a scene's timeline (start, volume, fades, trim, loop). The final video mixes them. Audio is not played back inside the app.
+
+**Physics.** When an object is added the app copies its mesh, makes a slightly bigger transparent copy (the collider shell, switch on or off with **Show colliders** in the Scene tab) and gives it a rigid body. `simulate_physics` runs Rapier over the scene: colliders cannot pass through each other, and the result (including pushes, knocks, falls and bounces) is written into the animation keyframes, so it is in the saved files and the render. Claude tunes behaviour with `set_physics` (mode static / driven / dynamic / kinematic, mass, friction, restitution, damping, drive_accel, release_at, velocity, margin, collider on/off) and `set_physics_world` (gravity, units_per_meter, floor_y). Contacts (time, pair, speed) are returned so impact sounds can be timed. Your own keys are kept: edit and simulate again, or `clear_physics_bake` to go back. Editing after a bake marks it stale and render refuses until you simulate again. Characters collide as a body column (arms swing freely). Needs `android/setup-three.sh` (it now also copies Rapier into `www/lib/rapier/`).
+
+**Rendering.** Tap **Render video** (or `render_video`): every scene is checked, then the app zips the manifest, the engine, each scene's animation and camera, only the assets and audio actually used, and sends it to the backend you pick with the **GitHub Actions / Kaggle** switch in the Scenes tab. Output is capped at 1280x720 (720x1280 portrait). The render machine saves the mp4 to your Cloudflare R2 bucket, which keeps it two days and then deletes it. The **Videos** tab (when connected to the relay) lists the bucket with **Download** (to the device) and **Delete**.
+
+- *GitHub Actions* (`.github/workflows/render-video.yml`): splits the film into chunks (about 600 frames each), renders up to 20 at once on separate runners, joins them with ffmpeg and mixes audio. Needs the repository + token entered in the app, and the R2 secrets for status and the Videos list.
+- *Kaggle*: the relay pushes a notebook, which downloads the package, renders (tries the GPU, else software) and uploads the mp4. Needs `KAGGLE_USERNAME`, `KAGGLE_KEY` and R2 in the relay environment. One render at a time; the 12 h limit applies.
+- Setup details: [docs/rendering.md](docs/rendering.md) (workflow, secrets, Kaggle) and [docs/relay-storage.md](docs/relay-storage.md) (R2 bucket, relay environment variables, CORS).
+
+**Good to know**
+
+- Rendering is software WebGL on both backends unless Kaggle's GPU path works; expect seconds per frame per runner. Use `set_render_settings` for lower fps while testing, and render one short scene first.
+- Shadows appear only in the final render. Only the clip named in the settings plays for a scene.
+- Not yet run end to end on real services: the camera/key maths, package logic, chunk join and relay storage are tested offline; three.js, Rapier, the phone/desktop apps, GitHub, Kaggle and R2 are not. Expect a round of fixes on first use.
 
 ## Rig naming
 
@@ -113,7 +155,7 @@ Skinning is automatic: each vertex is weighted to the nearest bone segments (up 
 
 ## Claude tools
 
-`list_library`, `add_assets`, `remove_asset`, `get_hierarchy`, `get_mesh_info`, `suggest_rig`, `auto_rig`, `create_armature`, `list_animations`, `apply_clip`, `set_transform`, `set_keyframe`, `set_morph`, `clear_keyframes`, `set_clip`, `list_clips`, `seek`, `play`, `stop`, `reset_pose`, `get_screenshot`.
+Library and rig: `list_library`, `add_assets`, `remove_asset`, `get_hierarchy`, `get_mesh_info`, `suggest_rig`, `auto_rig`, `create_armature`, `list_animations`, `apply_clip`. Animation: `set_transform`, `set_keyframe`, `set_morph`, `set_visibility`, `show_between`, `clear_keyframes`, `set_clip`, `list_clips`, `seek`, `play`, `stop`, `reset_pose`, `batch`. Scenes: `begin_scene`, `open_scene`, `list_scenes`, `delete_scene`, `reorder_scenes`, `name_scene`. Audio: `list_audio`, `set_audio`, `clear_audio`, `get_scene_audio`. Physics: `set_physics`, `set_physics_world`, `simulate_physics`, `get_physics`, `clear_physics_bake`. Camera and render: `camera_set_keys`, `camera_orbit`, `camera_clear`, `camera_get`, `set_render_settings`, `render_video`, `render_status`, `get_screenshot`.
 
 ## Known limits
 
