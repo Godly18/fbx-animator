@@ -75,7 +75,7 @@ class ProjectStore {
         return try { f.parentFile?.mkdirs(); f.writeBytes(bytes); "ok" } catch (e: Exception) { e.message ?: "write failed" }
     }
 
-    /** Only the app's own animation files (animations/**.json except project.json) can be deleted. */
+    /** Only the app's own animation files (any .json under animations, except project.json) can be deleted. */
     fun delete(rel: String): Boolean {
         if (!rel.startsWith("animations/") || !rel.endsWith(".json") || rel == "animations/project.json") return false
         val f = resolve(rel) ?: return false
