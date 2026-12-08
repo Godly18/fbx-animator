@@ -1262,6 +1262,17 @@ async function startRender(o = {}) {
       setJob({ phase: 'uploading', package_mb: mb, frames: manifest.total_frames, scenes: manifest.scenes.length, notes, detail: '' });
       if (be === 'github') {
         const { repo } = ghConfig();
+        // Preferred: send the package through the Cloudflare bucket (reliable, shows progress, no GitHub upload server involved).
+        let viaBucket = false; try { const st = await relayApi('/api/status'); viaBucket = !!(st.r2 && st.r2.configured); } catch { /* relay not connected: use the release asset */ }
+        if (viaBucket) {
+          const up = await relayApi('/api/jobs/upload-url', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+          await putWithProgress(up.put_url, new Blob([zip], { type: 'application/zip' }), (f) => setJob({ detail: `uploading ${(f * 100).toFixed(0)}%` }));
+          const pu = await relayApi('/api/jobs/package-url', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+          const info = await gh(`/repos/${repo}`);
+          await gh(`/repos/${repo}/actions/workflows/render-video.yml/dispatches`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ref: info.default_branch, inputs: { job: id, release_id: '0', package_url: pu.url } }) });
+          setJob({ phase: 'dispatched', detail: '', actions_url: `https://github.com/${repo}/actions/workflows/render-video.yml` });
+          toast('Render sent to GitHub Actions.'); pollJob(); return;
+        }
         const rel = await gh(`/repos/${repo}/releases`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag_name: `render-${id}`, name: `Render ${id}`, draft: true, body: 'Created by FBX Animator. The finished video is attached here when the workflow ends.' }) });
         await gh(rel.upload_url.replace(/\{.*$/, '') + '?name=render_package.zip', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: new Blob([zip], { type: 'application/zip' }) });
         const info = await gh(`/repos/${repo}`);

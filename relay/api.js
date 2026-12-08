@@ -85,6 +85,11 @@ export function registerApi(app, { token, getPhoneConnected = () => false, log =
       const id = needId(body); const expires_in = 7200;
       return { key: `jobs/${id}/package.zip`, put_url: needR2().presignPut(`jobs/${id}/package.zip`, { expires: expires_in }), expires_in };
     },
+    'POST /jobs/package-url': async ({ body }) => {
+      const id = needId(body); const r = needR2(); const expires_in = 6 * 3600;
+      if (!(await r.list(`jobs/${id}/package.zip`)).length) throw httpError(404, 'The package has not been uploaded yet.');
+      return { url: r.presignGet(`jobs/${id}/package.zip`, { expires: expires_in }), expires_in };
+    },
     'POST /jobs/kaggle': async ({ body }) => {
       const id = needId(body); needR2();
       if (!kaggle.kaggleConfigured(env)) throw httpError(503, 'Kaggle is not configured on the relay (KAGGLE_USERNAME, KAGGLE_KEY).');

@@ -10,8 +10,14 @@ on:
         required: true
         type: string
       release_id:
-        description: "Id of the draft release that holds render_package.zip"
-        required: true
+        description: "Id of the draft release that holds render_package.zip (0 when package_url is used)"
+        required: false
+        default: "0"
+        type: string
+      package_url:
+        description: "https URL of render_package.zip (the app sends a presigned bucket link). Empty = use the draft release asset"
+        required: false
+        default: ""
         type: string
 
 run-name: Render ${{ inputs.job }}
@@ -27,6 +33,7 @@ concurrency:
 env:
   JOB_ID: ${{ inputs.job }}
   RELEASE_ID: ${{ inputs.release_id }}
+  PACKAGE_URL: ${{ inputs.package_url }}
   RENDERER_DIR: pkg/engine/renderer
   # Cloudflare R2 (all optional: without them every R2 step is skipped)
   R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -55,12 +62,23 @@ jobs:
           if ! [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{1,60}$ ]]; then echo "::error::Invalid job id"; exit 1; fi
           if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then echo "::error::Invalid release id"; exit 1; fi
 
-      - name: Download render_package.zip from the draft release
+      - name: Download render_package.zip (bucket link or draft release)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [ -n "$PACKAGE_URL" ]; then
+            case "$PACKAGE_URL" in https://*) ;; *) echo "::error::package_url must be https"; exit 1;; esac
+            echo "::add-mask::$PACKAGE_URL"
+            curl -fsSL --retry 4 --retry-delay 3 -o render_package.zip "$PACKAGE_URL"
+            ls -l render_package.zip
+            mkdir pkg
+            unzip -q render_package.zip -d pkg
+            test -f pkg/manifest.json
+            test -f "$RENDERER_DIR/plan.mjs"
+            exit 0
+          fi
           # Draft releases are not reachable by tag, so list the assets by release id.
           AID=$(gh api --paginate "repos/$REPO/releases/$RELEASE_ID/assets" --jq '.[] | select(.name=="render_package.zip") | .id' | head -n1)
           if [ -z "$AID" ]; then echo "::error::Release $RELEASE_ID has no asset named render_package.zip"; exit 1; fi
@@ -236,6 +254,7 @@ jobs:
           echo "key=videos/$JOB_ID.mp4" >> "$GITHUB_OUTPUT"
 
       - name: Attach video to the draft release
+        if: env.RELEASE_ID != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
