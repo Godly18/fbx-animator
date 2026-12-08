@@ -226,12 +226,29 @@ def render_chunks(node, renderer, chunks, chrome, workers):
     return [parts[c["index"]] for c in chunks]
 
 
+def check_internet():
+    """Kaggle notebooks only get internet when the account is phone-verified and the notebook's Internet switch is on."""
+    import socket
+    host = urllib.parse.urlparse(JOB["package_url"]).hostname
+    for i in range(3):
+        try:
+            socket.getaddrinfo(host, 443)
+            return
+        except OSError as e:
+            log(f"no internet yet ({e}), retry {i + 1}/3")
+            time.sleep(4)
+    raise SystemExit("This Kaggle notebook has no internet access, so it cannot download the package. Fix: on kaggle.com verify your phone number "
+                     "(Settings > Phone verification), then open the notebook (Code > fbx-animator-render) > right side panel > Session options > "
+                     "turn Internet ON, and render again.")
+
+
 def main():
     if not JOB.get("id"):
         raise SystemExit("no job: __JOB_B64__ was not replaced")
     log(f"FBX Animator render job {JOB['id']}")
     try:
         os.makedirs(WORK, exist_ok=True)
+        check_internet()
         put_status("planning", "Kaggle kernel started, downloading the package")
         zp = os.path.join(WORK, "package.zip")
         download(JOB["package_url"], zp)

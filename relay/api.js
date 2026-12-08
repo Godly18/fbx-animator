@@ -89,7 +89,12 @@ export function registerApi(app, { token, getPhoneConnected = () => false, log =
       const id = needId(body); needR2();
       if (!kaggle.kaggleConfigured(env)) throw httpError(503, 'Kaggle is not configured on the relay (KAGGLE_USERNAME, KAGGLE_KEY).');
       const last = (await listJobs()).find((j) => j.backend === 'kaggle');
-      if (last && last.id !== id && ACTIVE.has(last.phase) && now().getTime() - Date.parse(last.updated) < 12 * HOUR) throw httpError(409, `Kaggle is still rendering "${last.id}" (${last.phase}). Only one Kaggle render can run at a time.`);
+      if (last && last.id !== id && ACTIVE.has(last.phase) && now().getTime() - Date.parse(last.updated) < 12 * HOUR) {
+        // The notebook may have died without reporting (for example no internet inside it): ask Kaggle itself before refusing.
+        let ks = ''; try { ks = await kaggle.kernelStatus(env); } catch { /* cannot tell: assume it is still running */ }
+        if (/complete|error|cancel/.test(ks)) await r2.put(`status/${last.id}.json`, JSON.stringify({ ...last, phase: 'failed', message: `The Kaggle notebook ended (${ks}) without finishing the render. Open its log on Kaggle.`, updated: now().toISOString() }), { contentType: 'application/json' }).catch(() => {});
+        else throw httpError(409, `Kaggle is still rendering "${last.id}" (${last.phase}). Only one Kaggle render can run at a time.`);
+      }
       if (!(await r2.list(`jobs/${id}/package.zip`)).length) throw httpError(404, 'The package has not been uploaded yet (use /api/jobs/upload-url first).');
       const day = 86400; const job = { id, package_url: r2.presignGet(`jobs/${id}/package.zip`, { expires: day }), video_put_url: r2.presignPut(`videos/${id}.mp4`, { expires: day }), status_put_url: r2.presignPut(`status/${id}.json`, { expires: day }) };
       if (Number(body.fps_hint) > 0) job.fps_hint = Number(body.fps_hint);
