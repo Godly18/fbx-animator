@@ -18,7 +18,12 @@ function runKaggle(args, env, timeoutMs = 120000) {
     const timer = setTimeout(() => { child.kill('SIGKILL'); finish(reject, new Error(`The kaggle CLI did not finish within ${timeoutMs / 1000} s.`)); }, timeoutMs);
     child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { out += d; });
     child.on('error', (e) => finish(reject, e.code === 'ENOENT' ? new Error('The kaggle CLI is not installed on the relay host. Run: pip install kaggle') : e));
-    child.on('close', (code) => code === 0 ? finish(resolve, out.trim()) : finish(reject, new Error(`kaggle ${args.slice(0, 2).join(' ')} failed (exit ${code}): ${out.trim().slice(-600)}`)));
+    child.on('close', (code) => {
+      if (code === 0) return finish(resolve, out.trim());
+      const miss = /ModuleNotFoundError: No module named '([\w.]+)'/.exec(out);
+      const hint = miss ? ` The kaggle CLI on the relay is missing the Python package "${miss[1]}". Run: pip install -r relay/requirements.txt (or: pip install ${miss[1]}) and redeploy.` : '';
+      finish(reject, new Error(`kaggle ${args.slice(0, 2).join(' ')} failed (exit ${code}): ${out.trim().slice(-300)}${hint}`));
+    });
   });
 }
 

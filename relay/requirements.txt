@@ -1,0 +1,12 @@
+# Python packages the relay needs for the Kaggle backend (install with: pip install -r requirements.txt)
+kaggle>=1.6
+# the kaggle CLI imports these but some releases do not list them as dependencies
+six
+python-slugify
+python-dateutil
+certifi
+urllib3
+requests
+tqdm
+bleach
+protobuf

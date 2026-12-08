@@ -37,7 +37,7 @@ Kaggle renders one video at a time on a free notebook with a time limit per sess
 
 1. Create a Kaggle account and **verify your phone number** (Settings, Phone verification). Without it notebooks cannot use the internet, and the render needs internet to fetch the package and upload the result.
 2. Kaggle **Settings, API, Create New Token** gives a `kaggle.json` with your `username` and `key`.
-3. On the relay host: `pip install kaggle` (Python 3.9+; the `kaggle` command must be on the relay's `PATH`).
+3. On the relay host: `pip install -r relay/requirements.txt` (Python 3.9+; the `kaggle` command must be on the relay's `PATH`). The file also lists `six` and a few other packages that some kaggle releases forget to declare (without `six` the push fails with `No module named 'six'`). On Render, set the build command to `npm install && pip install -r requirements.txt`.
 4. Set `KAGGLE_USERNAME` and `KAGGLE_KEY` on the relay and restart.
 
 The relay creates a private notebook named `<username>/fbx-animator-render`, with internet and GPU enabled, and pushes it for every render, replacing the previous version. Only one Kaggle render can run at a time: starting another while the last one is queued/rendering (and less than 12 h old) answers HTTP 409. Follow progress in the app's job list, or at `https://www.kaggle.com/code/<username>/fbx-animator-render`.
@@ -50,7 +50,7 @@ The relay creates a private notebook named `<username>/fbx-animator-render`, wit
 | `HTTP 403 SignatureDoesNotMatch` / `AccessDenied` | wrong secret, token scoped to another bucket, or wrong account id |
 | `R2 lifecycle rules not applied` in the log | token lacks bucket admin rights; harmless, the sweep covers it |
 | Browser download blocked by CORS | add the CORS rule from the section above |
-| `The kaggle CLI is not installed` | run `pip install kaggle` on the relay host and make sure it is on `PATH` |
+| `The kaggle CLI is not installed` | run `pip install -r relay/requirements.txt` on the relay host and make sure `kaggle` is on `PATH` |
 | `401 Unauthorized` from kaggle | wrong `KAGGLE_USERNAME` / `KAGGLE_KEY`, or the token was revoked |
 | Kaggle notebook cannot download or upload | phone verification missing (internet disabled) |
 | `Kaggle is still rendering ...` (409) | wait for the running job; if it is stuck, cancel it on kaggle.com |
