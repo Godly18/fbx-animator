@@ -6,7 +6,7 @@ import { unzipSync, zipSync, strToU8 } from 'three/addons/libs/fflate.module.js'
 import { suggestJoints } from './rigmath.js';
 import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys } from './clipmath.js';
 import { parseFbxBytes, buildArmature } from './scenebuild.js';
-import { loadRapier, inflateMesh, coreOnly, autoMargin, simulate } from './physics.js';
+import { loadRapier, inflateMesh, autoMargin, simulate } from './physics.js';
 import { normalizeKeys, cameraPoseAt, orbitKeys, renderLength, clipTime } from './camtrack.js';
 import { RENDER_DEFAULTS, cleanSettings, setupLighting, applyLighting, liveBox as liveBoxIn, makeResolver, applyTrack, fitLens, clipToThree } from './engine.js';
 
@@ -18,6 +18,24 @@ const san = (s) => String(s || 'node').replace(/[^A-Za-z0-9_-]/g, '_');
 const stem = (s) => san(String(s).replace(/\.[^.]+$/, ''));
 const eul = (a) => new THREE.Euler(...a.map(THREE.MathUtils.degToRad), 'XYZ');
 const eulDeg = (q) => { const e = new THREE.Euler().setFromQuaternion(q, 'XYZ'); return [e.x, e.y, e.z].map(THREE.MathUtils.radToDeg); };
+/* Axes Claude and the numeric fields use: X sideways (+X = the character's right), Y forward (the way characters face), Z up.
+   The engine, saved files and renderer keep three.js axes (Y up, characters face +Z, +X is the character's left); everything is converted at the
+   edge. The conversion is a proper rotation (it is its own inverse): user (x, y, z) <-> engine (-x, z, y). Only top-level objects and world-space
+   values are converted; bones and other child nodes keep the local axes of their parent. */
+const uV = (v) => [-v[0], v[2], v[1]];
+const uQ = (q) => [-q[0], q[2], q[1], q[3]];
+const uS = (v) => [v[0], v[2], v[1]];
+const AXES_NOTE = 'X sideways (+X = right of a character that faces +Y), Y forward, Z up. Top-level objects and world values use these axes; bones and other child nodes use their own local axes.';
+/** Arguments of set_transform / set_keyframe in the user's axes -> engine axes (only for top-level objects or world space). */
+function engineArgs(a, name) {
+  const o = find(name); if (!(o.parent === root || a.space === 'world')) return a;
+  const b = { ...a };
+  if (a.position) b.position = uV(a.position);
+  if (a.scale) b.scale = uS(a.scale);
+  if (a.quaternion) b.quaternion = uQ(a.quaternion);
+  else if (a.rotation) { b.quaternion = uQ(new Q().setFromEuler(eul(a.rotation)).toArray()); delete b.rotation; }
+  return b;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let toastTimer;
@@ -192,7 +210,7 @@ async function addAsset(path, savedNames) {
   const map = new Map(); orig.forEach(([n, o]) => { if (!map.has(n)) map.set(n, o.name); });
   obj.traverse((o) => { if (o.isMesh) o.frustumCulled = false; });
   const first = !root.children.length;
-  if (e.kind === 'character') obj.position.x = lib.filter((x) => x.kind === 'character' && x.node).length * 2.6; // line characters up so T-poses do not overlap
+  if (e.kind === 'character') obj.position.x = -lib.filter((x) => x.kind === 'character' && x.node).length * 2.6; // line characters up along +X (user axes) so T-poses do not overlap
   root.add(obj); e.node = obj.name;
   const imported = importEmbedded(obj, map);
   refresh(); if (first) frameAll(); syncAnimUI();
@@ -416,16 +434,15 @@ function setTransform(name, a) {
   }
   o.updateMatrixWorld(true);
 }
-function readTransform(o) {
+function readTransform(o, user = false) { // user: report in the user's axes (top-level objects locally, everything in world space)
   o.updateWorldMatrix(true, false);
   const wp = new V3(), wq = new Q(), ws = new V3(); o.matrixWorld.decompose(wp, wq, ws);
-  return {
-    node: o.name,
-    local: { position: rnd(o.position.toArray()), rotation_deg: rnd(eulDeg(o.quaternion), 2), quaternion: rnd(o.quaternion.toArray(), 5), scale: rnd(o.scale.toArray()) },
-    world: { position: rnd(wp.toArray()), rotation_deg: rnd(eulDeg(wq), 2), scale: rnd(ws.toArray()) },
-  };
+  const fmt = (p, q, sc, conv) => conv
+    ? { position: rnd(uV(p.toArray())), rotation_deg: rnd(eulDeg(new Q().fromArray(uQ(q.toArray()))), 2), quaternion: rnd(uQ(q.toArray()), 5), scale: rnd(uS(sc.toArray())) }
+    : { position: rnd(p.toArray()), rotation_deg: rnd(eulDeg(q), 2), quaternion: rnd(q.toArray(), 5), scale: rnd(sc.toArray()) };
+  const top = o.parent === root;
+  return { node: o.name, ...(user ? { axes: AXES_NOTE } : {}), local: fmt(o.position, o.quaternion, o.scale, user && top), world: fmt(wp, wq, ws, user) };
 }
-
 // numeric fields
 const fieldDefs = [['Position', 'p', 0.01], ['Rotation °', 'r', 1], ['Scale', 's', 0.01]];
 fieldDefs.forEach(([label, key, step]) => {
@@ -436,14 +453,14 @@ fieldDefs.forEach(([label, key, step]) => {
 const inputs = [...document.querySelectorAll('#fields input')];
 function refreshFields() {
   if (!selected) { inputs.forEach((i) => { i.value = ''; }); return; }
-  const t = readTransform(selected)[space];
+  const t = readTransform(selected, true)[space];
   const vals = { p: t.position, r: t.rotation_deg, s: t.scale };
   inputs.forEach((i) => { if (document.activeElement !== i) i.value = vals[i.dataset.k][+i.dataset.ax]; });
 }
 inputs.forEach((i) => i.addEventListener('change', () => {
   if (!selected) return;
   const get = (k) => inputs.filter((x) => x.dataset.k === k).map((x) => parseFloat(x.value) || 0);
-  setTransform(selected.name, { position: get('p'), rotation: get('r'), scale: get('s'), space });
+  setTransform(selected.name, engineArgs({ position: get('p'), rotation: get('r'), scale: get('s'), space }, selected.name));
   refreshFields();
 }));
 $('#modes').addEventListener('click', (e) => {
@@ -467,7 +484,7 @@ function nodeInfo(o, depth, max) {
   const info = {
     name: o.name,
     type: o.isBone ? 'Bone' : o.isSkinnedMesh ? 'SkinnedMesh' : o.isMesh ? 'Mesh' : o.type,
-    position: rnd(o.position.toArray(), 3), rotation_deg: rnd(eulDeg(o.quaternion), 1), scale: rnd(o.scale.toArray(), 3),
+    position: rnd((o.parent === root ? uV : (x) => x)(o.position.toArray()), 3), rotation_deg: rnd(o.parent === root ? eulDeg(new Q().fromArray(uQ(o.quaternion.toArray()))) : eulDeg(o.quaternion), 1), scale: rnd((o.parent === root ? uS : (x) => x)(o.scale.toArray()), 3),
   };
   if (o.userData && o.userData.std) info.standard_bone = o.userData.std;
   if (o.morphTargetDictionary) info.morph_targets = Object.keys(o.morphTargetDictionary);
@@ -480,15 +497,16 @@ function nodeInfo(o, depth, max) {
 }
 function countNodes(o) { let n = 0; o.traverse(() => n++); return n; }
 
+const ubox = (b) => ({ min: rnd([-b.max.x, b.min.z, b.min.y], 3), max: rnd([-b.min.x, b.max.z, b.max.y], 3) }); // a Box3 in engine axes -> user axes
 function hierarchy(a = {}) {
   const list = a.object ? [find(a.object)] : root.children;
   const max = a.depth ?? 4;
   return {
-    conventions: { up: '+Y', character_faces: '+Z', character_left: '+X', rotation: 'Euler XYZ in degrees, local rotation relative to parent', units: 'scene units as imported (FBX files are often in centimetres)' },
+    conventions: { axes: AXES_NOTE, up: '+Z', forward: '+Y', right: '+X', character_faces: '+Y (every object is added facing +Y)', rotation: 'Euler XYZ in degrees about the X, Y, Z axes above (yaw = about Z); child nodes and bones: local rotation relative to parent', units: 'scene units as imported (FBX files are often in centimetres)' },
     objects: list.map((o) => {
       const b = liveBox(o);
       const e = lib.find((x) => x.node === o.name);
-      return { name: o.name, kind: /__Armature$/.test(o.name) ? 'armature' : e ? e.kind : 'object', rigged: hasRig(o), has_mesh: hasMesh(o), node_count: countNodes(o), world_bbox: { min: rnd(b.min.toArray(), 3), max: rnd(b.max.toArray(), 3) }, ...(a.summary ? {} : { tree: nodeInfo(o, 0, max) }) };
+      return { name: o.name, kind: /__Armature$/.test(o.name) ? 'armature' : e ? e.kind : 'object', rigged: hasRig(o), has_mesh: hasMesh(o), node_count: countNodes(o), world_bbox: ubox(b), ...(a.summary ? {} : { tree: nodeInfo(o, 0, max) }) };
     }),
     clips: clipSummary(),
   };
@@ -511,8 +529,8 @@ function meshInfo(name, slices = 24) {
   const dy = size.y / slices;
   return {
     object: name, vertices: verts, rigged: hasRig(obj),
-    world_bbox: { min: rnd(box.min.toArray(), 3), max: rnd(box.max.toArray(), 3), size: rnd(size.toArray(), 3) },
-    note: 'Slices run bottom to top. Each row gives the extent of vertices in that height band (world space). In a T-pose the widest X rows are the arms.',
+    world_bbox: { ...ubox(box), size: rnd(uS(size.toArray()), 3) },
+    note: 'Slices run bottom to top. The height_profile rows keep the engine axes (up = y, front = z, sideways = x); world_bbox uses the user axes (up = z, forward = y, sideways = x, with +x being the right). In a T-pose the widest rows are the arms.',
     height_profile: rows.map((r, i) => r.n ? { y0: +(box.min.y + i * dy).toFixed(3), y1: +(box.min.y + (i + 1) * dy).toFixed(3), minX: +r.minX.toFixed(3), maxX: +r.maxX.toFixed(3), minZ: +r.minZ.toFixed(3), maxZ: +r.maxZ.toFixed(3) } : { y0: +(box.min.y + i * dy).toFixed(3), y1: +(box.min.y + (i + 1) * dy).toFixed(3), empty: true }),
   };
 }
@@ -557,6 +575,7 @@ function createArmature(objName, joints, saved) { // saved = {armature, bones:{s
   rigJoints.set(objName, { joints: jw, at: { p: obj.position.toArray(), q: obj.quaternion.toArray(), s: obj.scale.toArray() } });
   rigs.push({ id, object: objName, armature: armature.name, bones: list.map((r) => ({ node: r.bone.name, standard: r.std, parent: r.parent ? byStd.get(r.parent).bone.name : null })) });
   refresh();
+  try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } // the collider now follows the bones
   return { armature: armature.name, bones: list.map((r) => r.bone.name), skinned_meshes: res.skinned, weighting: 'automatic, nearest bone segment (up to 4 influences per vertex); face morph targets kept' };
 }
 $('#skel').addEventListener('change', (e) => helpers.forEach((h) => { h.visible = e.target.checked; }));
@@ -1429,80 +1448,148 @@ syncAudioUI();
 function camera_summary() {
   const r = (a) => a.map((x) => +x.toFixed(3));
   return {
-    keys: camKeys.map((k) => ({ time: k.t, position: r(k.position), ...(k.position_node ? { position_node: k.position_node } : {}), ...(k.look_at_node ? { look_at_node: k.look_at_node, look_offset: r(k.look_offset) } : { look_at: r(k.look_at) }), fov: k.fov, roll: k.roll, ease: k.ease, ...(k.cut ? { cut: true } : {}) })),
+    axes: AXES_NOTE,
+    keys: camKeys.map((k) => ({ time: k.t, position: r(uV(k.position)), ...(k.position_node ? { position_node: k.position_node } : {}), ...(k.look_at_node ? { look_at_node: k.look_at_node, look_offset: r(uV(k.look_offset)) } : { look_at: r(uV(k.look_at)) }), fov: k.fov, roll: k.roll, ease: k.ease, ...(k.cut ? { cut: true } : {}) })),
     length_seconds: +renderDuration().toFixed(3), settings: rcfg, clip: (renderClip() || {}).name || null,
   };
 }
 
 /* ------------------------------------------------------------------ commands from Claude */
 /* ------------------------------------------------------------------ physics: collider shells + rigid bodies
-   Every object gets a slightly bigger transparent copy of its own mesh (the collider shell) and a rigid body. simulate_physics runs
-   Rapier over the scene: colliders cannot pass through each other, dynamic bodies react to hits, and the result is written into the
-   keyframes (the keys you authored are kept in track.src so you can edit and simulate again, or undo with clear_physics_bake). */
+   Every object gets slightly bigger transparent copies of its own meshes (the collider shell) and a rigid body.
+   - Ordinary objects: one shell per mesh. The shell follows that mesh's live transform every frame, so if you move, rotate or scale an object
+     or any part of it, the collider is always exactly where the mesh is.
+   - Characters: body pieces (head, torso, pelvis, upper/lower arms and legs, hands, feet) fitted to the skin weights. They follow the bones every
+     frame, so the collider always matches the character's CURRENT pose, not the T-pose.
+   simulate_physics runs Rapier over the scene, rebuilding the collision shapes from the scene as it is at that moment, and writes the result
+   into the keyframes (the keys you authored are kept in track.src so you can edit and simulate again, or undo with clear_physics_bake). */
 const PH_KEYS = ['mode', 'collider', 'mass', 'friction', 'restitution', 'linear_damping', 'angular_damping', 'accel', 'release_at', 'velocity', 'margin', 'lock_rotation'];
 const topName = (n) => { const o = find(n); const t = topOf(o); const r = rigs.find((x) => x.armature === t.name); return r ? r.object : t.name; };
-const hipsOf = (name) => { const rg = rigs.find((r) => r.object === name); const b = rg && rg.bones.find((x) => x.standard === 'Hips'); return b ? nodes.get(b.node) || null : null; };
+const rigOf = (name) => rigs.find((r) => r.object === name);
+const hipsOf = (name) => { const rg = rigOf(name); const b = rg && rg.bones.find((x) => x.standard === 'Hips'); return b ? nodes.get(b.node) || null : null; };
 const physObjects = () => { const arm = new Set(rigs.map((r) => r.armature)); return root.children.filter((o) => !arm.has(o.name) && hasMesh(o) && lib.find((x) => x.node === o.name)); };
+const ONE = new V3(1, 1, 1);
 
 function disposeShell(name) {
-  const s = shells.get(name); if (s) { scene.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh.material.dispose(); shells.delete(name); }
+  const s = shells.get(name);
+  if (s) { for (const it of s.items) { scene.remove(it.mesh); it.mesh.geometry.dispose(); it.mesh.material.dispose(); } shells.delete(name); }
   colData.delete(name);
 }
 function disposeAllShells() { [...shells.keys()].forEach(disposeShell); colData.clear(); }
 
-/** Copy the object's meshes (in its own frame, at world scale), push the copy out by a margin, show it as a transparent shell. */
+const LIMBS = new Set(['LeftArm', 'RightArm', 'LeftForeArm', 'RightForeArm', 'LeftUpLeg', 'RightUpLeg', 'LeftLeg', 'RightLeg']);
+const nextStd = (std) => (/ForeArm$/.test(std) ? std.replace('ForeArm', 'Hand') : /Arm$/.test(std) ? std.replace('Arm', 'ForeArm') : /UpLeg$/.test(std) ? std.replace('UpLeg', 'Leg') : std.replace('Leg', 'Foot'));
+const pct = (sorted, f) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(f * (sorted.length - 1))))];
+
+/** Body pieces for a rigged character, fitted to the skin weights in the bind pose and stored in each bone's own frame. */
+function rigPartsFor(o, margin) {
+  const rg = rigOf(o.name); if (!rg) return null;
+  const byNode = new Map(rg.bones.map((b) => [b.node, b]));
+  const skinned = []; o.traverse((m) => { if (m.isSkinnedMesh && m.skeleton) skinned.push(m); });
+  if (!skinned.length) return null;
+  const acc = new Map(); const tmp = new V3();
+  for (const m of skinned) {
+    const sk = m.skeleton, g = m.geometry, pa = g.attributes.position, si = g.attributes.skinIndex, sw = g.attributes.skinWeight; if (!si || !sw) continue;
+    const Ms = sk.bones.map((b, i) => new THREE.Matrix4().multiplyMatrices(sk.boneInverses[i], m.bindMatrix)); // bind-pose mesh space -> bone space
+    for (let v = 0; v < pa.count; v++) {
+      let bi = -1, bw = 0.4; for (let k = 0; k < 4; k++) { const w = sw.getComponent(v, k); if (w > bw) { bw = w; bi = si.getComponent(v, k); } }
+      if (bi < 0) continue; const bone = sk.bones[bi]; if (!bone || !byNode.has(bone.name)) continue;
+      let A = acc.get(bone.name); if (!A) acc.set(bone.name, A = { sk, bi, pts: [] });
+      tmp.fromBufferAttribute(pa, v).applyMatrix4(Ms[bi]); A.pts.push(tmp.x, tmp.y, tmp.z);
+    }
+  }
+  const parts = [];
+  for (const [name, A] of acc) {
+    const ent = byNode.get(name); const std = ent.standard || ''; const n = A.pts.length / 3;
+    if (/Eye|Jaw/.test(std) || n < 12) continue;
+    const sc = new V3().setFromMatrixScale(new THREE.Matrix4().copy(A.sk.boneInverses[A.bi]).invert()); const s = (sc.x + sc.y + sc.z) / 3 || 1; // bone units -> scene units
+    const m = margin / s; const pts = A.pts;
+    if (LIMBS.has(std)) {
+      const cb = rg.bones.find((c) => c.standard === nextStd(std)); const ci = cb ? A.sk.bones.findIndex((b) => b.name === cb.node) : -1;
+      if (ci >= 0) {
+        const axis = new V3().setFromMatrixPosition(new THREE.Matrix4().copy(A.sk.boneInverses[ci]).invert()).applyMatrix4(A.sk.boneInverses[A.bi]); // child joint in this bone's frame
+        const L = axis.length();
+        if (L > 1e-6) {
+          const dir = axis.clone().normalize(); const rad = []; const v = new V3();
+          for (let i = 0; i < pts.length; i += 3) { v.set(pts[i], pts[i + 1], pts[i + 2]); const t = v.dot(dir); if (t < -0.15 * L || t > 1.15 * L) continue; rad.push(v.addScaledVector(dir, -t).length()); }
+          if (rad.length >= 8) {
+            rad.sort((a, b) => a - b); const r = pct(rad, 0.9) + m; const hh = Math.max(0, L / 2 - r);
+            parts.push({ bone: name, kind: 'capsule', hh: hh * s, r: r * s, lp: axis.clone().multiplyScalar(0.5).toArray(), lq: new Q().setFromUnitVectors(new V3(0, 1, 0), dir).toArray() });
+            continue;
+          }
+        }
+      }
+    }
+    const lo = [], hi = [];
+    for (let a = 0; a < 3; a++) { const c = []; for (let i = a; i < pts.length; i += 3) c.push(pts[i]); c.sort((x, y) => x - y); lo.push(pct(c, 0.02)); hi.push(pct(c, 0.98)); }
+    parts.push({ bone: name, kind: 'cuboid', h: [0, 1, 2].map((a) => Math.max((hi[a] - lo[a]) / 2 + m, 1e-4) * s), lp: [0, 1, 2].map((a) => (hi[a] + lo[a]) / 2), lq: [0, 0, 0, 1] });
+  }
+  return parts.length ? parts : null;
+}
+const _lm = new THREE.Matrix4(), _wm = new THREE.Matrix4(), _lp = new V3(), _lq = new Q(), _ws = new V3();
+/** World pose of a body piece = its bone's current world matrix x the piece's offset in the bone's frame. */
+function partPose(part, bone, fresh) {
+  if (!fresh) bone.updateWorldMatrix(true, false);
+  _lm.compose(_lp.fromArray(part.lp), _lq.fromArray(part.lq), ONE); _wm.multiplyMatrices(bone.matrixWorld, _lm);
+  const p = new V3(), q = new Q(); _wm.decompose(p, q, _ws); return { p, q };
+}
+
+const defaultMode = (name) => {
+  const cfg = scn.physics[name] || {}; if (cfg.mode) return cfg.mode;
+  const tracks = ownedTracks(name);
+  if (tracks.some(([, tr]) => authored(tr, 'p').length > 1 || authored(tr, 'q').length > 1)) return 'driven';
+  return tracks.some(([, tr]) => (tr.v || []).some((k) => k[1] === 0)) ? 'kinematic' : 'static';
+};
+
+/** Build the collider data and the visible transparent shells for one object. */
 function buildShell(o) {
   disposeShell(o.name);
   const cfg = scn.physics[o.name] || {}; if (cfg.collider === false) return null;
   root.updateMatrixWorld(true);
-  const wp = new V3(), wq = new Q(), ws = new V3(); o.matrixWorld.decompose(wp, wq, ws);
-  const inv = new THREE.Matrix4().compose(wp, wq, new V3(1, 1, 1)).invert();
-  const pos = [], idx = []; let base = 0; const v = new V3();
+  const upm = unitsPerMeter(); const box = new THREE.Box3().setFromObject(o); const size = box.getSize(new V3()).toArray(); const maxDim = Math.max(...size, 1e-6);
+  const margin = cfg.margin != null ? cfg.margin : autoMargin(maxDim, upm) * (defaultMode(o.name) === 'static' ? 0.25 : 1);
+  const meshes = [];
   o.traverse((m) => {
-    if (!m.isMesh || !m.geometry || !m.geometry.attributes.position) return;
-    const pa = m.geometry.attributes.position, mt = new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld);
-    for (let i = 0; i < pa.count; i++) { v.fromBufferAttribute(pa, i).applyMatrix4(mt); pos.push(v.x, v.y, v.z); }
-    if (m.geometry.index) for (const i of m.geometry.index.array) idx.push(base + i); else for (let i = 0; i < pa.count; i++) idx.push(base + i);
-    base += pa.count;
+    if (!m.isMesh || m.isSkinnedMesh || !m.geometry || !m.geometry.attributes.position || !m.geometry.attributes.position.count) return;
+    const pa = m.geometry.attributes.position; const ws = new V3(); m.matrixWorld.decompose(new V3(), new Q(), ws); const k = (Math.abs(ws.x) + Math.abs(ws.y) + Math.abs(ws.z)) / 3 || 1;
+    const pos = new Float32Array(pa.count * 3); for (let i = 0; i < pa.count; i++) { pos[3 * i] = pa.getX(i); pos[3 * i + 1] = pa.getY(i); pos[3 * i + 2] = pa.getZ(i); }
+    const sh = inflateMesh(pos, m.geometry.index ? m.geometry.index.array : null, margin / k);
+    meshes.push({ mesh: m, positions: sh.positions, index: sh.index });
   });
-  if (!pos.length) return null;
-  const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
-  for (let i = 0; i < pos.length; i += 3) for (let a = 0; a < 3; a++) { lo[a] = Math.min(lo[a], pos[i + a]); hi[a] = Math.max(hi[a], pos[i + a]); }
-  const size = [0, 1, 2].map((a) => hi[a] - lo[a]); const maxDim = Math.max(...size, 1e-6);
-  const margin = cfg.margin != null ? cfg.margin : autoMargin(maxDim);
-  const shell = inflateMesh(Float32Array.from(pos), Uint32Array.from(idx), margin);
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(shell.positions, 3)); g.setIndex(new THREE.BufferAttribute(shell.index, 1));
-  const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x40c8ff, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide }));
-  mesh.matrixAutoUpdate = false; mesh.frustumCulled = false; mesh.visible = showCol; mesh.name = '__collider_' + o.name; mesh.raycast = () => {};
-  scene.add(mesh); shells.set(o.name, { mesh });
-  colData.set(o.name, { positions: shell.positions, index: shell.index, size, maxDim, margin, volume: size[0] * size[1] * size[2] });
-  return colData.get(o.name);
+  const rig = rigPartsFor(o, margin);
+  if (!meshes.length && !rig) return null;
+  const items = []; const mat = () => new THREE.MeshBasicMaterial({ color: 0x40c8ff, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide });
+  const add = (geo, extra) => { const mesh = new THREE.Mesh(geo, mat()); mesh.matrixAutoUpdate = false; mesh.frustumCulled = false; mesh.visible = showCol; mesh.name = '__collider_' + o.name; mesh.raycast = () => {}; scene.add(mesh); items.push({ mesh, ...extra }); };
+  for (const M of meshes) { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(M.positions, 3)); g.setIndex(new THREE.BufferAttribute(M.index, 1)); add(g, { src: M.mesh }); }
+  if (rig) for (const P of rig) { const bone = nodes.get(P.bone); if (!bone) continue; add(P.kind === 'capsule' ? new THREE.CapsuleGeometry(P.r, P.hh * 2, 4, 12) : new THREE.BoxGeometry(P.h[0] * 2, P.h[1] * 2, P.h[2] * 2), { part: P, bone }); }
+  shells.set(o.name, { items });
+  const d = { meshes, rig, size, maxDim, margin, volume: size[0] * size[1] * size[2] }; colData.set(o.name, d); return d;
 }
 function ensureShells() { for (const o of physObjects()) if (!colData.has(o.name) && (scn.physics[o.name] || {}).collider !== false) { try { buildShell(o); } catch (err) { log('collider failed for ' + o.name + ': ' + err.message); } } }
 
-// The shell follows its object; for a rigged character it also follows the hips sideways (that is where the body really is).
-const _hv = new V3();
-function bodyFrame(o, name, out) { // writes position into out.p and rotation into out.q (world)
-  const wp = new V3(), wq = new Q(), ws = new V3(); o.updateWorldMatrix(true, false); o.matrixWorld.decompose(wp, wq, ws);
-  const h = hipsOf(name);
-  if (h) {
-    h.updateWorldMatrix(true, false); const now = h.getWorldPosition(new V3()); const r = rest.get(h.name);
-    const restW = r ? new V3().fromArray(r.p).applyMatrix4(h.parent.matrixWorld) : now; wp.x += now.x - restW.x; wp.z += now.z - restW.z;
-  }
-  out.p = wp; out.q = wq; return out;
+/** Where the rigid body sits: an ordinary object's own pose, or a character's hips position (the body pieces carry the pose). */
+function bodyFrame(o, name, out) {
+  const d = colData.get(name); const h = hipsOf(name);
+  if (h && d && d.rig) { h.updateWorldMatrix(true, false); out.p = h.getWorldPosition(new V3()); out.q = new Q(); return out; }
+  const wp = new V3(), wq = new Q(), ws = new V3(); o.updateWorldMatrix(true, false); o.matrixWorld.decompose(wp, wq, ws); out.p = wp; out.q = wq; return out;
 }
+/** Every frame the shells snap to their meshes / bones, so they show exactly what the simulation will use. */
 function syncShells() {
-  if (!showCol || !shells.size) return;
+  if (!showCol || !shells.size) return; root.updateMatrixWorld(true);
   for (const [name, s] of shells) {
-    const o = nodes.get(name); if (!o) continue; const f = bodyFrame(o, name, {});
-    s.mesh.matrix.compose(f.p, f.q, new V3(1, 1, 1)); s.mesh.matrixWorldNeedsUpdate = true; s.mesh.visible = o.visible;
+    const o = nodes.get(name); const vis = !!o && o.visible;
+    for (const it of s.items) {
+      it.mesh.visible = vis; if (!vis) continue;
+      if (it.src) it.mesh.matrix.copy(it.src.matrixWorld); else { const pz = partPose(it.part, it.bone, true); it.mesh.matrix.compose(pz.p, pz.q, ONE); }
+      it.mesh.matrixWorldNeedsUpdate = true;
+    }
   }
 }
-$('#showcol').addEventListener('change', (e) => { showCol = e.target.checked; shells.forEach((s) => { s.mesh.visible = showCol; }); });
+$('#showcol').addEventListener('change', (e) => { showCol = e.target.checked; shells.forEach((s) => s.items.forEach((it) => { it.mesh.visible = showCol; })); });
 
 /* --- effective settings */
 const ownedTracks = (name) => {
-  const c = getClip(); const rg = rigs.find((r) => r.object === name); const out = []; const want = new Set();
+  const c = getClip(); const rg = rigOf(name); const out = []; const want = new Set();
   const o = nodes.get(name); if (o) o.traverse((n) => want.add(n.name));
   const arm = rg && nodes.get(rg.armature); if (arm) arm.traverse((n) => want.add(n.name));
   for (const n of want) if (c.tracks[n]) out.push([n, c.tracks[n]]);
@@ -1510,12 +1597,8 @@ const ownedTracks = (name) => {
 };
 const authored = (tr, k) => (tr.src && tr.src[k]) || tr[k];
 function effective(name) {
-  const cfg = scn.physics[name] || {}; const d = colData.get(name); const rg = rigs.find((r) => r.object === name);
-  const tracks = ownedTracks(name); const e = lib.find((x) => x.node === name);
-  const moves = tracks.some(([, tr]) => authored(tr, 'p').length > 1 || authored(tr, 'q').length > 1);
-  const blinks = tracks.some(([, tr]) => (tr.v || []).some((k) => k[1] === 0));
-  const mode = cfg.mode || (moves ? 'driven' : blinks ? 'kinematic' : 'static');
-  const isChar = !!rg || (e && e.kind === 'character'); const upm = unitsPerMeter();
+  const cfg = scn.physics[name] || {}; const d = colData.get(name); const rg = rigOf(name); const e = lib.find((x) => x.node === name);
+  const mode = defaultMode(name); const isChar = !!rg || (e && e.kind === 'character'); const upm = unitsPerMeter();
   const vol = d ? d.volume / (upm * upm * upm) : 0.1;
   return {
     mode, collider: cfg.collider !== false, isChar,
@@ -1545,26 +1628,35 @@ async function simulatePhysics(a = {}) {
   const upm = unitsPerMeter(); const W = scn.world || {};
   // the animator's own keys drive the targets (never the previous bake)
   const author = { tracks: Object.fromEntries(Object.entries(c.tracks).map(([n, tr]) => [n, { ...tr, p: authored(tr, 'p'), q: authored(tr, 'q') }])) };
-  restPose();
+  restPose(); sample(author, from); root.updateMatrixWorld(true);
   const info = objs.map((o) => {
-    const eff = effective(o.name), d = colData.get(o.name), h = hipsOf(o.name);
-    return { o, eff, d, h, name: o.name, tg: { p: new Float64Array(3 * (F + 1)), q: new Float64Array(4 * (F + 1)), vis: new Uint8Array(F + 1) }, hipsLocal: h ? new Float64Array(3 * (F + 1)) : null, ref: {} };
+    const eff = effective(o.name), d = colData.get(o.name), h = hipsOf(o.name); const rig = !!(h && d.rig && d.rig.length);
+    return { o, eff, d, h, rig, name: o.name, tg: { p: new Float64Array(3 * (F + 1)), q: new Float64Array(4 * (F + 1)), vis: new Uint8Array(F + 1) },
+      poses: rig ? new Float64Array((F + 1) * d.rig.length * 7) : null, hipsLocal: rig ? new Float64Array(3 * (F + 1)) : null, ref: {} };
   }).filter((x) => x.eff.collider);
+  // collision shapes come from the scene as it is at the start of the range (so they are wherever the meshes really are)
+  for (const x of info) {
+    if (x.rig) { x.shape = { type: 'rig', parts: x.d.rig.map((P) => ({ kind: P.kind, r: P.r, hh: P.hh, h: P.h })), poses: x.poses }; continue; }
+    bodyFrame(x.o, x.name, x.ref);
+    const inv = new THREE.Matrix4().compose(x.ref.p, x.ref.q, ONE).invert(); const v = new V3();
+    x.shape = { type: 'multi', items: x.d.meshes.map((M) => {
+      const mt = new THREE.Matrix4().multiplyMatrices(inv, M.mesh.matrixWorld); const out = new Float32Array(M.positions.length);
+      for (let i = 0; i < M.positions.length; i += 3) { v.set(M.positions[i], M.positions[i + 1], M.positions[i + 2]).applyMatrix4(mt); out[i] = v.x; out[i + 1] = v.y; out[i + 2] = v.z; }
+      return x.eff.mode === 'static' ? { type: 'trimesh', positions: out, index: M.index } : { type: 'hull', points: out };
+    }) };
+  }
   for (let f = 0; f <= F; f++) {
-    sample(author, from + f / fps);
+    sample(author, from + f / fps); root.updateMatrixWorld(true);
     for (const x of info) {
       bodyFrame(x.o, x.name, x.ref); x.ref.p.toArray(x.tg.p, 3 * f); x.ref.q.toArray(x.tg.q, 4 * f); x.tg.vis[f] = x.o.visible ? 1 : 0;
-      if (x.h) x.h.position.toArray(x.hipsLocal, 3 * f);
+      if (x.rig) x.h.position.toArray(x.hipsLocal, 3 * f);
+      if (x.rig) x.d.rig.forEach((P, i) => { const bone = nodes.get(P.bone); if (!bone) return; const pz = partPose(P, bone, true); const o7 = (f * x.d.rig.length + i) * 7; pz.p.toArray(x.poses, o7); pz.q.toArray(x.poses, o7 + 3); });
       if (f === 0 && x.h) { x.h.parent.updateWorldMatrix(true, false); x.toLocal = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().copy(x.h.parent.matrixWorld).invert()); }
     }
-    if (f % 200 === 0) { setStatus(`Physics: reading poses ${Math.round((100 * f) / F)}%`); await new Promise((r) => setTimeout(r, 0)); }
+    if (f % 100 === 0) { setStatus(`Physics: reading poses ${Math.round((100 * f) / F)}%`); await new Promise((r) => setTimeout(r, 0)); }
   }
-  const bodies = info.map((x) => {
-    const pts = x.eff.isChar ? coreOnly(x.d.positions) : x.d.positions;
-    return { name: x.name, mode: x.eff.mode, mass: x.eff.mass, friction: x.eff.friction, restitution: x.eff.restitution, linear_damping: x.eff.linear_damping, angular_damping: x.eff.angular_damping,
-      accel: x.eff.accel, lock_rotation: x.eff.lock_rotation || x.eff.isChar, release_at: x.eff.release_at || 0, velocity: x.eff.velocity,
-      shape: x.eff.mode === 'static' ? { type: 'trimesh', positions: x.d.positions, index: x.d.index } : { type: 'hull', points: pts }, targets: x.tg };
-  });
+  const bodies = info.map((x) => ({ name: x.name, mode: x.eff.mode, mass: x.eff.mass, friction: x.eff.friction, restitution: x.eff.restitution, linear_damping: x.eff.linear_damping, angular_damping: x.eff.angular_damping,
+    accel: x.eff.accel, lock_rotation: x.eff.lock_rotation || x.rig, release_at: x.eff.release_at || 0, velocity: x.eff.velocity, shape: x.shape, targets: x.tg }));
   setStatus('Physics: simulating…'); await new Promise((r) => setTimeout(r, 20));
   const res = simulate(R, { upm, gravity: W.gravity ?? 9.81, fps, from, to, substeps: 4, floor: W.floor_y ?? null, bodies });
   // write the result into the keyframes
@@ -1579,18 +1671,18 @@ async function simulatePhysics(a = {}) {
     const out = res.bodies[x.name]; const kp = [], kq = [], kh = [];
     for (let f = 0; f <= F; f++) {
       const t = +(from + f / fps).toFixed(4);
-      if (x.h) {
-        const d = new V3(out.p[3 * f] - x.tg.p[3 * f], 0, out.p[3 * f + 2] - x.tg.p[3 * f + 2]).applyMatrix3(x.toLocal);
+      if (x.rig) { // a character: the push-back goes into the hips so the whole body is moved out of whatever it was inside
+        const d = new V3(out.p[3 * f] - x.tg.p[3 * f], out.p[3 * f + 1] - x.tg.p[3 * f + 1], out.p[3 * f + 2] - x.tg.p[3 * f + 2]).applyMatrix3(x.toLocal);
         kh.push([t, x.hipsLocal[3 * f] + d.x, x.hipsLocal[3 * f + 1] + d.y, x.hipsLocal[3 * f + 2] + d.z]);
       } else {
         kp.push([t, out.p[3 * f], out.p[3 * f + 1], out.p[3 * f + 2]]); kq.push([t, out.q[4 * f], out.q[4 * f + 1], out.q[4 * f + 2], out.q[4 * f + 3]]);
       }
     }
-    if (x.h) put2(x.h.name, 'p', kh, tolP); else { put2(x.name, 'p', kp, tolP); put2(x.name, 'q', kq, tolQ); }
+    if (x.rig) put2(x.h.name, 'p', kh, tolP); else { put2(x.name, 'p', kp, tolP); put2(x.name, 'q', kq, tolQ); }
   }
   c.duration = Math.max(c.duration, to); scn.baked = true; scn.stale = false;
   restPose(); syncAnimUI(); seek(Math.min(curTime, c.duration)); saveSoon(); setStatus('Physics done');
-  const bodiesOut = info.map((x) => ({ object: x.name, mode: x.eff.mode, mass: x.eff.mass }));
+  const bodiesOut = info.map((x) => ({ object: x.name, mode: x.eff.mode, mass: x.eff.mass, collider: x.rig ? `${x.d.rig.length} body pieces following the pose` : `${x.d.meshes.length} mesh collider(s)` }));
   return { simulated: { from, to, frames: F, fps, units_per_meter: upm }, bodies: bodiesOut, tracks_written: written, contacts: res.contacts.map((k) => ({ ...k })).slice(0, 200), contacts_total: res.contacts.length,
     note: 'Keys written into the animation. Authored keys are kept: edit and call simulate_physics again, or clear_physics_bake to go back.' };
 }
@@ -1603,14 +1695,14 @@ function clearPhysicsBake() {
 function getPhysics() {
   ensureShells();
   return { baked: scn.baked, stale: scn.stale, world: { gravity: (scn.world || {}).gravity ?? 9.81, units_per_meter: unitsPerMeter(), floor_y: (scn.world || {}).floor_y ?? null },
-    objects: physObjects().map((o) => ({ object: o.name, has_collider: colData.has(o.name), ...effective(o.name), size: colData.has(o.name) ? colData.get(o.name).size.map((v) => +v.toFixed(3)) : null })) };
+    objects: physObjects().map((o) => { const d = colData.get(o.name); return { object: o.name, has_collider: !!d, collider: d ? (d.rig ? `${d.rig.length} body pieces following the pose` : `${d.meshes.length} mesh collider(s)`) : null, ...effective(o.name), velocity: uV(effective(o.name).velocity), size: d ? uS(d.size).map((v) => +v.toFixed(3)) : null }; }) };
 }
 function setPhysics(a) {
   const name = topName(a.node); const cur = { ...(scn.physics[name] || {}) };
-  for (const k of PH_KEYS) { const v = k === 'accel' ? a.drive_accel : a[k]; if (v !== undefined) cur[k] = v; }
+  for (const k of PH_KEYS) { const v = k === 'accel' ? a.drive_accel : a[k]; if (v !== undefined) cur[k] = k === 'velocity' ? uV(v) : v; }
   scn.physics[name] = cur;
-  if (a.collider !== undefined || a.margin !== undefined) { const o = nodes.get(name); if (o) { try { buildShell(o); } catch (err) { log(err.message); } } }
-  return { object: name, ...effective(name), note: 'Call simulate_physics to apply.' };
+  if (a.collider !== undefined || a.margin !== undefined || a.mode !== undefined) { const o = nodes.get(name); if (o) { try { buildShell(o); } catch (err) { log(err.message); } } }
+  const e = effective(name); return { object: name, ...e, velocity: uV(e.velocity), note: 'Call simulate_physics to apply. Velocity uses the user axes (X right, Y forward, Z up).' };
 }
 function setPhysicsWorld(a) {
   scn.world = { ...(scn.world || {}) }; for (const k of ['gravity', 'units_per_meter', 'floor_y']) if (a[k] !== undefined) scn.world[k] = a[k];
@@ -1645,9 +1737,9 @@ const commands = {
   set_morph: (a) => setMorph(a),
   reset_pose: () => { restPose(); refreshFields(); return { ok: true }; },
   set_transform: (a) => {
-    const o = find(a.node); setTransform(a.node, a);
+    const o = find(a.node); setTransform(a.node, engineArgs(a, a.node));
     if (o.parent === root) rest.set(o.name, { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() }); // placing a top-level object moves its rest pose
-    refreshFields(); return readTransform(o);
+    refreshFields(); return readTransform(o, true);
   },
   set_visibility: (a) => {
     const c = getClip(a.clip); const o = find(a.node); const t = a.time ?? curTime;
@@ -1674,7 +1766,7 @@ const commands = {
     const c = getClip(a.clip); if (c.name !== activeClip) { activeClip = c.name; syncAnimUI(); }
     const t = a.time ?? curTime; seek(t, c);
     const any = a.position || a.rotation || a.quaternion || a.scale;
-    if (any) setTransform(a.node, a);
+    if (any) setTransform(a.node, engineArgs(a, a.node));
     const o = find(a.node);
     const r = rest.get(a.node);
     const scaleMoved = r && o.scale.toArray().some((x, i) => Math.abs(x - r.s[i]) > 1e-6);
@@ -1694,13 +1786,13 @@ const commands = {
     return { settings: rcfg, length_seconds: renderDuration(), frames: Math.round(renderDuration() * rcfg.fps) };
   },
   camera_set_keys: (a) => {
-    const incoming = (a.keys || []).map((k) => ({ ...k, time: k.time ?? k.t }));
+    const incoming = (a.keys || []).map((k) => ({ ...k, time: k.time ?? k.t, ...(k.position ? { position: uV(k.position) } : {}), ...(k.look_at ? { look_at: uV(k.look_at) } : {}), ...(k.look_offset ? { look_offset: uV(k.look_offset) } : {}) }));
     setCamera(a.replace ? incoming : mergeRaw(camRaw, incoming));
     return camera_summary();
   },
   camera_orbit: (a) => {
-    const center = a.center || (a.node ? resolveNode(a.node) : null); if (!center) throw new Error('Give center [x,y,z] or a node name that exists in the scene.');
-    const keys = orbitKeys({ ...a, center, look_at_node: a.look_at_node || a.node });
+    const center = a.center ? uV(a.center) : (a.node ? resolveNode(a.node) : null); if (!center) throw new Error('Give center [x,y,z] or a node name that exists in the scene.');
+    const keys = orbitKeys({ ...a, center, look_at_node: a.look_at_node || a.node, ...(a.look_offset ? { look_offset: uV(a.look_offset) } : {}) });
     setCamera(a.replace ? keys : mergeRaw(camRaw, keys));
     return camera_summary();
   },

@@ -83,7 +83,7 @@ function buildServer() {
   tool('remove_asset', 'Remove a top-level object (and its armature) from the scene.', { name: z.string() });
 
   tool('get_hierarchy',
-    'List objects in the loaded scene as trees of nodes (name, type, local transform, morph target names) plus clips. Use summary:true for a short overview of a big scene, then ask for one object with a deeper tree. Conventions: +Y up, characters face +Z, character left is +X, rotations are Euler XYZ degrees.',
+    'List objects in the loaded scene as trees of nodes (name, type, local transform, morph target names) plus clips. Use summary:true for a short overview of a big scene, then ask for one object with a deeper tree. AXES: X is sideways (+X = right of a character that faces +Y), Y is forward, Z is up; rotation is Euler XYZ degrees about those axes (turning a character left/right = rotation about Z). Applies to top-level objects and to world space; bones and other child nodes use their own local axes. Every object is added facing +Y.',
     { object: z.string().optional().describe('Only this top-level object'), depth: z.number().int().min(1).max(20).optional().describe('Tree depth, default 4'), summary: z.boolean().optional().describe('Names, kinds and bounding boxes only') });
 
   tool('get_mesh_info',
@@ -115,11 +115,11 @@ function buildServer() {
     { object: z.string(), joints: z.array(z.object({ name: z.string(), parent: z.string().nullable().optional(), position: vec3, tail: vec3.optional(), bias: z.number().min(0.5).max(10).optional() })).min(2) });
 
   tool('set_transform',
-    'Set position, rotation (Euler XYZ degrees or quaternion xyzw) and/or scale of a node in local or world axes. Returns the node transform in both spaces.',
+    'Set position, rotation (Euler XYZ degrees or quaternion xyzw) and/or scale of a node in local or world axes. Returns the node transform in both spaces. AXES: X is sideways (+X = right of a character that faces +Y), Y is forward, Z is up; rotation is Euler XYZ degrees about those axes (turning a character left/right = rotation about Z). Applies to top-level objects and to world space; bones and other child nodes use their own local axes. Every object is added facing +Y.',
     { node: z.string(), position: vec3.optional(), rotation: vec3.optional(), quaternion: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(), scale: vec3.optional(), space: spaceEnum });
 
   tool('set_keyframe',
-    'Pose a node at a time and record a keyframe. The scene is first posed to that time so world-space values are consistent. Any of position/rotation/scale you pass are keyed; with none, the node\'s current pose is keyed. A rest-pose key at t=0 is added automatically. Interpolation is linear (slerp for rotation), so add extra keys for easing.',
+    'Pose a node at a time and record a keyframe. The scene is first posed to that time so world-space values are consistent. Any of position/rotation/scale you pass are keyed; with none, the node\'s current pose is keyed. A rest-pose key at t=0 is added automatically. Interpolation is linear (slerp for rotation), so add extra keys for easing. AXES: X is sideways (+X = right of a character that faces +Y), Y is forward, Z is up; rotation is Euler XYZ degrees about those axes (turning a character left/right = rotation about Z). Applies to top-level objects and to world space; bones and other child nodes use their own local axes. Every object is added facing +Y.',
     { node: z.string(), time: z.number().min(0).optional().describe('Seconds. Defaults to the app\'s current time.'), clip: z.string().optional(), position: vec3.optional(), rotation: vec3.optional(), quaternion: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(), scale: vec3.optional(), space: spaceEnum });
 
   // ---- scenes: one per scene of the script; each is saved in its own folder in the project ----
@@ -141,7 +141,7 @@ function buildServer() {
   tool('clear_audio', 'Remove one file\'s cues from this scene, or all cues if file is omitted.', { file: z.string().optional() });
   tool('get_scene_audio', 'The audio cues of the current scene.', {});
   tool('set_physics',
-    'Tune an object\'s collider/rigidbody (every object gets one automatically, shown as a slightly bigger transparent copy of its mesh). mode: static (scenery, never moves), driven (default for animated objects: follows your keyframes but is blocked by colliders and pushes dynamic bodies), dynamic (free physics with gravity: falls, gets knocked), kinematic (follows keys exactly, ignores collisions). Also mass, friction, restitution (bounciness), linear_damping, angular_damping, drive_accel (how hard a driven body can push, m/s2), release_at (a driven body becomes dynamic at this time: throw, drop), velocity (initial, for dynamic), collider (false = no collider), margin (shell thickness). Then call simulate_physics.',
+    'Tune an object\'s collider/rigidbody (every object gets one automatically, shown as a slightly bigger transparent copy of its mesh). mode: static (scenery, never moves), driven (default for animated objects: follows your keyframes but is blocked by colliders and pushes dynamic bodies), dynamic (free physics with gravity: falls, gets knocked), kinematic (follows keys exactly, ignores collisions). Also mass, friction, restitution (bounciness), linear_damping, angular_damping, drive_accel (how hard a driven body can push, m/s2), release_at (a driven body becomes dynamic at this time: throw, drop), velocity (initial, for dynamic; X right / Y forward / Z up), collider (false = no collider), margin (shell thickness). The collider shell always follows its mesh live (move or rotate anything and it comes along); a character\'s collider is a set of body pieces (head, torso, pelvis, arms, legs, hands, feet) that follow its CURRENT pose, so check with get_physics and look at the shells in the app. Then call simulate_physics.',
     { node: z.string(), mode: z.enum(['static', 'driven', 'dynamic', 'kinematic']).optional(), collider: z.boolean().optional(), mass: z.number().positive().optional(), friction: z.number().min(0).optional(), restitution: z.number().min(0).max(1.5).optional(), linear_damping: z.number().min(0).optional(), angular_damping: z.number().min(0).optional(), drive_accel: z.number().positive().optional(), release_at: z.number().min(0).optional(), velocity: vec3.optional(), margin: z.number().min(0).optional(), lock_rotation: z.boolean().optional() });
   tool('set_physics_world', 'Physics world settings for this scene: gravity (m/s2, default 9.81) and units_per_meter (1 if the scene is in metres, 100 if in cm; auto-detected from character height by default) and floor_y (height of an invisible ground plane so dynamic things do not fall forever; leave unset if the scene has its own floor object).', { gravity: z.number().optional(), units_per_meter: z.number().positive().optional(), floor_y: z.number().optional() });
   tool('simulate_physics',
@@ -161,11 +161,11 @@ function buildServer() {
   // ---- camera direction and rendering: the app is the render engine, GitHub Actions runs it headless ----
   const camKey = z.object({
     time: z.number().min(0).describe('Seconds on the timeline (the same clock as the animation clip)'),
-    position: vec3.describe('Camera position in scene axes (+Y up). With position_node this is an offset from that node.'),
+    position: vec3.describe('Camera position, X right / Y forward / Z up. With position_node this is an offset from that node.'),
     position_node: z.string().optional().describe('Follow this node: the camera sits at the node plus position (chase and tracking shots)'),
     look_at: vec3.optional().describe('Point to aim at. Keep the previous key\'s target if you leave out both look_at and look_at_node.'),
     look_at_node: z.string().optional().describe('Aim at this animated node or object (a top-level object aims at its centre; use a bone such as Dennis__Head for a precise point)'),
-    look_offset: vec3.optional().describe('Added to the aim point, for example [0,0.5,0]'),
+    look_offset: vec3.optional().describe('Added to the aim point, for example [0,0,0.5] (X right, Y forward, Z up)'),
     fov: z.number().min(1).max(170).optional().describe('Vertical field of view in degrees, default 50; smaller = zoom in'),
     roll: z.number().optional().describe('Tilt in degrees'),
     ease: z.enum(['auto', 'linear', 'smooth', 'in', 'out']).optional().describe('How the camera moves from this key to the next. auto (default) = one smooth path through all keys; linear = straight at constant speed; smooth/in/out = ease'),
@@ -175,7 +175,7 @@ function buildServer() {
     'Direct the camera of the current scene. You control only the camera: objects and lighting stay as they are. Give keys with a time, position, and a target (look_at or look_at_node); the camera moves between keys on a smooth path. A "cut" key makes a hard cut, so several shots are just keys with cut:true. Keys merge by time unless replace:true. Check shots with get_screenshot view:"camera" and a time. The timeline is the animation clip\'s clock. Units are scene units (FBX files are often in cm: check get_hierarchy bounding boxes).',
     { keys: z.array(camKey).min(1).max(200), replace: z.boolean().optional().describe('Replace the whole camera track instead of merging by time') });
   tool('camera_orbit',
-    'Add a circular camera move around a point or an object: a 360 reveal, a half turn, a slow arc. Creates keys every ~30 degrees. Angle 0 is the +Z side, 90 the +X side. Merges into the track unless replace:true.',
+    'Add a circular camera move around a point or an object: a 360 reveal, a half turn, a slow arc. Creates keys every ~30 degrees. Angle 0 is the +Y side (in front of a character that faces +Y), 90 the -X side (that character\'s left). Centre and offsets use X right / Y forward / Z up; height is above the centre. Merges into the track unless replace:true.',
     { center: vec3.optional(), node: z.string().optional().describe('Orbit this object instead of a fixed point (its centre now) and keep aiming at it'), radius: z.number().positive(), height: z.number().optional().describe('Camera height above the centre'), start_angle: z.number().optional(), end_angle: z.number().optional(), start_time: z.number().min(0), end_time: z.number().positive(), fov: z.number().min(1).max(170).optional(), look_at_node: z.string().optional(), look_offset: vec3.optional(), replace: z.boolean().optional() });
   tool('camera_clear', 'Remove the whole camera track.', {});
   tool('camera_get', 'Return the camera keys, the render settings and the render length.', {});

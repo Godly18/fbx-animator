@@ -51,9 +51,12 @@ export function coreOnly(points, halfWidthFraction = 0.22) {
   for (let i = 0; i < points.length; i += 3) if (Math.abs(points[i] - cx) <= halfWidthFraction * h) keep.push(points[i], points[i + 1], points[i + 2]);
   return keep.length >= 12 ? Float32Array.from(keep) : points;
 }
-export const autoMargin = (maxDim) => Math.max(maxDim * 0.01, 1e-4);
+/** Default shell thickness: 0.4% of the object's biggest size, never more than 1.5 cm (so things rest on the floor, not above it). */
+export const autoMargin = (maxDim, upm = 1) => Math.max(Math.min(maxDim * 0.004, 0.015 * upm), 1e-4 * upm);
 
 const qmul = (a, b) => [a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0], a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]];
+const qconj = (q) => [-q[0], -q[1], -q[2], q[3]];
+const qrot = (q, v) => { const t = qmul(qmul(q, [v[0], v[1], v[2], 0]), qconj(q)); return [t[0], t[1], t[2]]; };
 function qslerp(a, b, f) {
   let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; let s = 1; if (d < 0) { s = -1; d = -d; }
   let k0 = 1 - f, k1 = f; if (d < 0.9995) { const th = Math.acos(d), sn = Math.sin(th); k0 = Math.sin((1 - f) * th) / sn; k1 = Math.sin(f * th) / sn; }
@@ -64,7 +67,9 @@ function qslerp(a, b, f) {
  * Run the simulation.
  * cfg: { upm (scene units per metre), gravity (m/s2), fps, from, to (seconds), substeps,
  *        bodies: [{ name, mode, mass, friction, restitution, linear_damping, angular_damping, accel (m/s2), lock_rotation, release_at, velocity,
- *                   shape: {type:'hull', points} | {type:'trimesh', positions, index}   (scene units, object frame),
+ *                   shape: {type:'hull', points} | {type:'trimesh', positions, index} | {type:'multi', items:[hull|trimesh...]} (scene units, body frame)
+ *                          | {type:'rig', parts:[{kind:'ball',r}|{kind:'cuboid',h:[x,y,z]}|{kind:'capsule',hh,r}], poses: Float64Array((F+1)*parts*7: world x,y,z,qx,qy,qz,qw per frame)}
+ *                          a rig is a character's body pieces that follow its current pose, frame by frame,
  *                   targets: { p: Float64Array(3*(F+1)), q: Float64Array(4*(F+1)), vis: Uint8Array(F+1) } }] }
  * Returns { frames, bodies: { name: { p, q } } (scene units, one pose per frame), contacts: [{t, a, b, speed}] }.
  */
@@ -76,6 +81,14 @@ export function simulate(R, cfg) {
   const tgt = (b, f) => { const i = Math.min(F, Math.max(0, f)); const k = Math.floor(i), r = i - k, k2 = Math.min(F, k + 1), T = b.targets;
     const p = [0, 1, 2].map((a) => (T.p[3 * k + a] + (T.p[3 * k2 + a] - T.p[3 * k + a]) * r) / upm);
     const q = qslerp([0, 1, 2, 3].map((a) => T.q[4 * k + a]), [0, 1, 2, 3].map((a) => T.q[4 * k2 + a]), r); return { p, q, vis: T.vis[r < 0.5 ? k : k2] }; };
+  // pose of rig part i relative to the body frame at (fractional) frame fpos, in metres
+  const rigRel = (b, fpos, i) => {
+    const n = b.shape.parts.length, P = b.shape.poses; const k = Math.min(F, Math.max(0, Math.floor(fpos))), r = Math.min(1, Math.max(0, fpos - k)), k2 = Math.min(F, k + 1);
+    const get = (kk) => { const o = (kk * n + i) * 7; return { p: [P[o], P[o + 1], P[o + 2]], q: [P[o + 3], P[o + 4], P[o + 5], P[o + 6]] }; };
+    const A = get(k), B = get(k2); const wp = [0, 1, 2].map((a) => (A.p[a] + (B.p[a] - A.p[a]) * r) / upm); const wq = qslerp(A.q, B.q, r);
+    const T = tgt(b, fpos); const cq = qconj(T.q); const d = qrot(cq, [wp[0] - T.p[0], wp[1] - T.p[1], wp[2] - T.p[2]]);
+    return { p: d, q: qmul(cq, wq) };
+  };
   const live = [];
   for (const b of cfg.bodies) {
     const t0 = tgt(b, 0); const pts = (a) => Float32Array.from(a, (x) => x / upm);
@@ -87,15 +100,27 @@ export function simulate(R, cfg) {
     if (b.mode === 'driven' && b.release_at > 0) desc.setGravityScale(0).lockRotations();
     if (b.mode === 'dynamic' && b.lock_rotation) desc.lockRotations();
     const body = world.createRigidBody(desc);
-    let cd = b.shape.type === 'trimesh' ? R.ColliderDesc.trimesh(pts(b.shape.positions), b.shape.index) : R.ColliderDesc.convexHull(pts(b.shape.points));
-    if (!cd) { // degenerate (flat) hull: fall back to its bounding box
-      const p = b.shape.points || b.shape.positions; const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
-      for (let i = 0; i < p.length; i += 3) for (let a = 0; a < 3; a++) { lo[a] = Math.min(lo[a], p[i + a]); hi[a] = Math.max(hi[a], p[i + a]); }
-      cd = R.ColliderDesc.cuboid(...[0, 1, 2].map((a) => Math.max(1e-3, (hi[a] - lo[a]) / 2 / upm))).setTranslation(...[0, 1, 2].map((a) => (hi[a] + lo[a]) / 2 / upm));
+    const makeDesc = (sh) => {
+      let cd = sh.type === 'trimesh' ? R.ColliderDesc.trimesh(pts(sh.positions), sh.index) : R.ColliderDesc.convexHull(pts(sh.points));
+      if (!cd) { // degenerate (flat) hull: fall back to its bounding box
+        const p = sh.points || sh.positions; const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+        for (let i = 0; i < p.length; i += 3) for (let a = 0; a < 3; a++) { lo[a] = Math.min(lo[a], p[i + a]); hi[a] = Math.max(hi[a], p[i + a]); }
+        cd = R.ColliderDesc.cuboid(...[0, 1, 2].map((a) => Math.max(1e-3, (hi[a] - lo[a]) / 2 / upm))).setTranslation(...[0, 1, 2].map((a) => (hi[a] + lo[a]) / 2 / upm));
+      }
+      return cd;
+    };
+    const finish = (cd, n) => { cd.setFriction(b.friction ?? 0.6).setRestitution(b.restitution ?? 0.1).setActiveEvents(R.ActiveEvents.COLLISION_EVENTS); if (dyn) cd.setMass(Math.max(0.01, (b.mass ?? 10) / n)); return cd; };
+    if (b.shape.type === 'rig') {
+      const parts = b.shape.parts; b.rigCols = [];
+      parts.forEach((P, i) => {
+        let cd = P.kind === 'ball' ? R.ColliderDesc.ball(P.r / upm) : P.kind === 'capsule' ? R.ColliderDesc.capsule(P.hh / upm, P.r / upm) : R.ColliderDesc.cuboid(P.h[0] / upm, P.h[1] / upm, P.h[2] / upm);
+        const rel = rigRel(b, 0, i); cd.setTranslation(...rel.p).setRotation({ x: rel.q[0], y: rel.q[1], z: rel.q[2], w: rel.q[3] });
+        const col = world.createCollider(finish(cd, parts.length), body); byCollider.set(col.handle, b.name); b.rigCols.push(col);
+      });
+    } else {
+      const items = b.shape.type === 'multi' ? b.shape.items : [b.shape];
+      for (const sh of items) { const col = world.createCollider(finish(makeDesc(sh), items.length), body); byCollider.set(col.handle, b.name); }
     }
-    cd.setFriction(b.friction ?? 0.6).setRestitution(b.restitution ?? 0.1).setActiveEvents(R.ActiveEvents.COLLISION_EVENTS);
-    if (dyn) cd.setMass(Math.max(0.01, b.mass ?? 10));
-    const col = world.createCollider(cd, body); byCollider.set(col.handle, b.name);
     if (b.mode === 'dynamic' && b.velocity) body.setLinvel({ x: b.velocity[0] / upm, y: b.velocity[1] / upm, z: b.velocity[2] / upm }, true);
     if (b.mode === 'driven') { const t1 = tgt(b, 1 / substeps); body.setLinvel({ x: (t1.p[0] - t0.p[0]) / dt, y: (t1.p[1] - t0.p[1]) / dt, z: (t1.p[2] - t0.p[2]) / dt }, true); }
     live.push({ b, body, released: false, enabled: true });
@@ -108,7 +133,9 @@ export function simulate(R, cfg) {
     for (let s = 0; s < substeps; s++) {
       const tNow = from + (f + s / substeps) / fps; const fpos = f + (s + 1) / substeps;
       for (const L of live) {
-        const { b, body } = L; if (b.mode === 'static') continue;
+        const { b, body } = L;
+        if (b.rigCols && L.enabled) b.rigCols.forEach((col, i) => { const r = rigRel(b, fpos, i); col.setTranslationWrtParent({ x: r.p[0], y: r.p[1], z: r.p[2] }); col.setRotationWrtParent({ x: r.q[0], y: r.q[1], z: r.q[2], w: r.q[3] }); });
+        if (b.mode === 'static') continue;
         const T = tgt(b, fpos);
         if (T.vis === 0 && L.enabled) { body.setEnabled(false); L.enabled = false; } else if (T.vis !== 0 && !L.enabled) { body.setEnabled(true); L.enabled = true; body.setTranslation({ x: T.p[0], y: T.p[1], z: T.p[2] }, true); body.setLinvel({ x: 0, y: 0, z: 0 }, true); }
         if (!L.enabled) continue;
@@ -141,4 +168,4 @@ export function simulate(R, cfg) {
   world.free && world.free();
   return { frames: F + 1, bodies: out, contacts };
 }
-export const _qmul = qmul;
+export const _qmul = qmul; export const _qrot = qrot;
