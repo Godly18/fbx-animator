@@ -207,12 +207,14 @@ class MainActivity : AppCompatActivity() {
             return JSONObject().put("ok", true).put("pending", true).toString()
         }
 
-        @JavascriptInterface fun listProject(): String = store.list()
-        @JavascriptInterface fun readProjectFile(rel: String): String = store.readText(rel)
-        @JavascriptInterface fun writeProjectFile(rel: String, text: String): String = store.writeText(rel, text)
-        @JavascriptInterface fun deleteProjectFile(rel: String): Boolean = store.delete(rel)
+        // An exception (or running out of memory) thrown out of a bridge method kills the whole app, so each one is guarded.
+        @JavascriptInterface fun listProject(): String = try { store.list() } catch (e: Throwable) { "[]" }
+        @JavascriptInterface fun readProjectFile(rel: String): String = try { store.readText(rel) } catch (e: Throwable) { "" }
+        @JavascriptInterface fun writeProjectFile(rel: String, text: String): String =
+            try { store.writeText(rel, text) } catch (e: Throwable) { e.message ?: "write failed" }
+        @JavascriptInterface fun deleteProjectFile(rel: String): Boolean = try { store.delete(rel) } catch (e: Throwable) { false }
         @JavascriptInterface fun writeProjectBinary(rel: String, base64: String): String =
-            try { store.writeBinary(rel, Base64.decode(base64, Base64.DEFAULT)) } catch (e: Exception) { e.message ?: "write failed" }
+            try { store.writeBinary(rel, Base64.decode(base64, Base64.DEFAULT)) } catch (e: Throwable) { e.message ?: "write failed" }
 
         /** Download an https file (a rendered video from the bucket) into the Downloads folder with the system download manager. */
         @JavascriptInterface
@@ -245,8 +247,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun saveFile(name: String, base64: String) {
-            pendingExport = Base64.decode(base64, Base64.DEFAULT)
-            runOnUiThread { createDoc.launch(name) }
+            try {
+                pendingExport = Base64.decode(base64, Base64.DEFAULT)
+                runOnUiThread { try { createDoc.launch(name) } catch (e: Exception) { } }
+            } catch (e: Throwable) {
+                runOnUiThread { Toast.makeText(this@MainActivity, "Export failed: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
         }
     }
 
@@ -280,7 +286,15 @@ class MainActivity : AppCompatActivity() {
 
         web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                loader.shouldInterceptRequest(request.url)
+                try { loader.shouldInterceptRequest(request.url) } catch (e: Throwable) { null }
+
+            // When Android kills the WebView's renderer (usually out of memory on a big scene) the default is to
+            // crash the whole app. Instead reopen the screen; the project autosaves, so open the folder again.
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                Toast.makeText(this@MainActivity, "The 3D view ran out of memory and was restarted. Your project is autosaved; open the folder again.", Toast.LENGTH_LONG).show()
+                runOnUiThread { recreate() }
+                return true
+            }
         }
         web.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(

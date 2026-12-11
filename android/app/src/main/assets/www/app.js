@@ -1953,7 +1953,7 @@ function syncPromoUI() {
 async function storePromo(file) {
   const n = native(); if (!n || !proj || !n.writeProjectBinary) throw new Error('Open a project folder first: the clip is stored in it.');
   if (!PROMO_RE.test(file.name)) throw new Error('Choose a video file (mp4, mov, m4v, webm or mkv).');
-  if (file.size > 80 * 1048576) throw new Error('That clip is over 80 MB. Use a shorter or more compressed clip.');
+  if (file.size > 25 * 1048576) throw new Error('That clip is over 25 MB (the phone runs out of memory above that). Use a shorter or more compressed clip.');
   const bytes = new Uint8Array(await file.arrayBuffer()); const base = 'like_and_subscribe.' + file.name.split('.').pop().toLowerCase();
   if (projExtra.promo && projExtra.promo.file !== base) n.deleteProjectFile('promo/' + projExtra.promo.file);
   const res = n.writeProjectBinary('promo/' + base, b64(bytes)); if (res !== 'ok') throw new Error('Could not save the clip: ' + res);
