@@ -48,14 +48,17 @@ The workflow in `.github/workflows/build-android.yml` downloads three.js 0.170.0
 2. Choose **Build Android APK** in the left list.
 3. Click **Run workflow**, pick the `main` branch, click the green **Run workflow** button.
 
-**Download the APKs**
+**Download the builds**
 
-1. Actions → click the finished run (green tick).
-2. Scroll to **Artifacts** at the bottom of the run page.
-3. Download `fbx-animator-debug-apk` (contains `app-debug.apk`) and unzip it. Copy the APK to your phone and install it (allow "install unknown apps"). This is the one to use for testing.
-4. Download `fbx-animator-release-apk` for the release build. Without signing set up (see below) it contains `app-release-unsigned.apk`, which Android will not install. With signing set up it contains the installable `app-release.apk`. Use the debug APK for testing.
+Builds are published as GitHub Release assets, not Actions artifacts, so they do not use your Actions storage.
 
-Artifacts are kept for 30 days.
+1. Open your repository on GitHub → **Releases** (right-hand side of the code page).
+2. Every push to `main` or manual run replaces the pre-release **Latest build** (tag `latest-build`). When you publish a Release yourself, the build attaches the files to that Release instead.
+3. Under **Assets** download `fbx-animator-<tag>-debug.apk` and copy it to your phone (allow "install unknown apps"). This is the one to use for testing.
+4. `fbx-animator-<tag>-release.apk` is the release build. Without signing set up (see below) the file is named `...-release-unsigned.apk`, which Android will not install. Use the debug APK for testing.
+5. The Windows installer and portable exe are in the same Assets list.
+
+Render jobs (video) hand their pieces between jobs as temporary release assets that are deleted when the render ends; the finished video is attached to the draft release the app created.
 
 **Sign the release APK (optional)**
 
@@ -89,7 +92,7 @@ First use: Android asks you to turn on **All files access** for the app (a setti
 
 ## Windows app
 
-The same web app also builds as a Windows program (`desktop/`, Electron). The workflow produces `FBX-Animator-Setup-<version>.exe` (installer) and `FBX-Animator-Portable-<version>.exe`, which you download from Actions → the run → **Artifacts** → `fbx-animator-windows`. Windows SmartScreen may warn because the exe is not code-signed: choose More info → Run anyway. On Windows, opening a zip shows the normal folder dialog (with Make New Folder), and Open folder, autosave, Export and the Link tab work the same way. To try it from source: `bash android/setup-three.sh`, then `cd desktop && npm install && npm start`. It has not been run on Windows yet.
+The same web app also builds as a Windows program (`desktop/`, Electron). The workflow produces `FBX-Animator-Setup-<version>.exe` (installer) and `FBX-Animator-Portable-<version>.exe`, which you download from the repository's **Releases** page (Assets). Windows SmartScreen may warn because the exe is not code-signed: choose More info → Run anyway. On Windows, opening a zip shows the normal folder dialog (with Make New Folder), and Open folder, autosave, Export and the Link tab work the same way. To try it from source: `bash android/setup-three.sh`, then `cd desktop && npm install && npm start`. It has not been run on Windows yet.
 
 ## Fewer approval prompts, and running in the background
 
@@ -126,6 +129,12 @@ Notes for this pack: characters are placed 2.6 m apart along X when added; compo
 
 **Audio.** Open an audio zip (Scenes tab), then `list_audio` / `set_audio` / `clear_audio` / `get_scene_audio` put sound cues on a scene's timeline (start, volume, fades, trim, loop). The final video mixes them. Audio is not played back inside the app.
 
+**Parenting.** `set_parent {node:"Gun", parent:"Vinnie__RightHand"}` attaches any node to any other node or bone. `follow: "local"` (default) makes the child move, turn and scale with the parent; `follow: "world"` links it but keeps its own world position while the parent moves; `inherit: ["position"]` etc. mixes the two. `keep_world` (default true) means nothing jumps when the link starts. `start`/`end` (clip seconds) make the link timed: pick a gun up at 2 s and put it down at 6 s, and it keeps its world pose after `end`. While linked, the child's own keys are relative to the parent. Links are solved after the animation is sampled, in the app and in the render, and are saved in `scene.json` (`links`).
+
+**Lip sync and subtitles.** Characters with the 15 viseme blendshapes (`viseme_sil`, `_PP`, `_FF`, `_TH`, `_DD`, `_kk`, `_CH`, `_SS`, `_nn`, `_RR`, `_aa`, `_E`, `_ih`, `_oh`, `_ou`; the older `_I _O _U _FV _MBP` names also work) can speak: `lip_sync` turns the line's text into mouth keys on every mesh of the character that has visemes (head, goatee, mask ...). Given the voice file (`audio`) it reads the audio's loudness, starts and ends the line where the voice really is, skips pauses and opens wider on loud parts; without audio give `start`/`end`. `add_dialogue` does one script line in a single call: audio cue + lip sync + subtitle. `add_subtitles` adds a package of cues `{speaker, text, start, end}` for a scene (scene seconds, same clock as `set_audio`), `set_subtitle_style` sets font size, colours, position and speaker colours for the whole project. Subtitles are burned into the frames at render time (in each render chunk, so they stay in sync with the audio) and appear in the camera-view screenshot and preview. They are saved in `scene.json` (`subtitles`).
+
+**Like & subscribe clip.** In the Scenes tab choose your clip (stored as `promo/like_and_subscribe.<ext>` in the project folder). Rendered videos get it at the start, in the middle (at the scene change nearest the middle, else a gap between subtitles, else the exact middle) and at the end; tick or untick each position, or switch it off. The clip is scaled to the video's size and frame rate (letterboxed), and silent audio is added if it has none. Without a clip the video is stitched without re-encoding, as before. Claude can check and toggle it with `get_promo` / `set_promo` but cannot upload the file.
+
 **Physics.** When an object is added the app copies its mesh, makes a slightly bigger transparent copy (the collider shell, switch on or off with **Show colliders** in the Scene tab) and gives it a rigid body. `simulate_physics` runs Rapier over the scene: colliders cannot pass through each other, and the result (including pushes, knocks, falls and bounces) is written into the animation keyframes, so it is in the saved files and the render. Claude tunes behaviour with `set_physics` (mode static / driven / dynamic / kinematic, mass, friction, restitution, damping, drive_accel, release_at, velocity, margin, collider on/off) and `set_physics_world` (gravity, units_per_meter, floor_y). Contacts (time, pair, speed) are returned so impact sounds can be timed. Your own keys are kept: edit and simulate again, or `clear_physics_bake` to go back. Editing after a bake marks it stale and render refuses until you simulate again. Colliders are rebuilt from the scene every time you simulate, and the shells you see follow the meshes live, so a collider is always where its mesh is (move, rotate or scale an object, or part of it, and it comes along). A character's collider is a set of body pieces (head, torso, pelvis, arms, legs, hands, feet) fitted to its skin weights that follow the bones frame by frame, so it matches the character's current pose; if a body is pushed out of something, the push-back is written into the hips. Needs `android/setup-three.sh` (it now also copies Rapier into `www/lib/rapier/`).
 
 **Rendering.** Tap **Render video** (or `render_video`): every scene is checked, then the app zips the manifest, the engine, each scene's animation and camera, only the assets and audio actually used, and sends it to the backend you pick with the **GitHub Actions / Kaggle** switch in the Scenes tab. Output is capped at 1280x720 (720x1280 portrait). The render machine saves the mp4 to your Cloudflare R2 bucket, which keeps it two days and then deletes it. The **Videos** tab (when connected to the relay) lists the bucket with **Download** (to the device) and **Delete**.
@@ -159,7 +168,7 @@ Skinning is automatic: each vertex is weighted to the nearest bone segments (up 
 
 ## Claude tools
 
-Library and rig: `list_library`, `add_assets`, `remove_asset`, `get_hierarchy`, `get_mesh_info`, `suggest_rig`, `auto_rig`, `create_armature`, `list_animations`, `apply_clip`. Animation: `set_transform`, `set_keyframe`, `set_morph`, `set_visibility`, `show_between`, `clear_keyframes`, `set_clip`, `list_clips`, `seek`, `play`, `stop`, `reset_pose`, `batch`. Scenes: `begin_scene`, `open_scene`, `list_scenes`, `delete_scene`, `reorder_scenes`, `name_scene`. Audio: `list_audio`, `set_audio`, `clear_audio`, `get_scene_audio`. Physics: `set_physics`, `set_physics_world`, `simulate_physics`, `get_physics`, `clear_physics_bake`. Camera and render: `camera_set_keys`, `camera_orbit`, `camera_clear`, `camera_get`, `set_render_settings`, `render_video`, `render_status`, `get_screenshot`.
+Library and rig: `list_library`, `add_assets`, `remove_asset`, `get_hierarchy`, `get_mesh_info`, `suggest_rig`, `auto_rig`, `create_armature`, `list_animations`, `apply_clip`. Animation: `set_transform`, `set_keyframe`, `set_morph`, `set_visibility`, `show_between`, `clear_keyframes`, `set_clip`, `list_clips`, `seek`, `play`, `stop`, `reset_pose`, `batch`. Parenting: `set_parent`, `get_parents`. Lip sync and dialogue: `get_visemes`, `lip_sync`, `clear_lipsync`, `add_dialogue`. Subtitles: `add_subtitles`, `set_subtitle_style`, `list_subtitles`, `clear_subtitles`. Like-and-subscribe clip: `get_promo`, `set_promo`. Scenes: `begin_scene`, `open_scene`, `list_scenes`, `delete_scene`, `reorder_scenes`, `name_scene`. Audio: `list_audio`, `set_audio`, `clear_audio`, `get_scene_audio`. Physics: `set_physics`, `set_physics_world`, `simulate_physics`, `get_physics`, `clear_physics_bake`. Camera and render: `camera_set_keys`, `camera_orbit`, `camera_clear`, `camera_get`, `set_render_settings`, `render_video`, `render_status`, `get_screenshot`.
 
 ## Known limits
 

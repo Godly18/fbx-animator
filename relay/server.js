@@ -60,7 +60,7 @@ function call(cmd, args = {}, timeoutMs = 60000) {
 }
 
 /* ---------------------------------------------------------- MCP tools */
-const SLOW = new Set(['add_assets', 'auto_rig', 'apply_clip', 'list_animations', 'suggest_rig', 'create_armature', 'open_scene', 'list_audio', 'set_audio', 'simulate_physics']); // loading FBX on a phone can take a while
+const SLOW = new Set(['add_assets', 'auto_rig', 'apply_clip', 'list_animations', 'suggest_rig', 'create_armature', 'open_scene', 'list_audio', 'set_audio', 'simulate_physics', 'lip_sync', 'add_dialogue']); // loading FBX on a phone can take a while
 const vec3 = z.tuple([z.number(), z.number(), z.number()]);
 const spaceEnum = z.enum(['local', 'world']).optional().describe('local = relative to the parent node (default). world = scene axes.');
 
@@ -107,7 +107,7 @@ function buildServer() {
     { character: z.string().describe('Top-level object name, e.g. Dennis'), clip: z.string(), source: z.string().optional().describe('Animation file name if the clip is not in HumanoidRig_AllClips'), as: z.string().optional().describe('Name of the clip to create or add to') });
 
   tool('set_morph',
-    'Set face morph targets (blendshapes) on a mesh such as Dennis_Body: Blink_L, Blink_R, EyesClosed, JawOpen, Smile, Frown, BrowUp, BrowAngry, Surprise, and visemes viseme_aa, _E, _I, _O, _U, _FV, _MBP. Weights 0 to 1. Pass time to keyframe them in the active clip (use this for lip sync and expressions).',
+    'Set face morph targets (blendshapes) on a mesh such as Dennis_Body: Blink_L, Blink_R, EyesClosed, JawOpen, Smile, Frown, BrowUp, BrowAngry, Surprise, and the 15 mouth visemes viseme_sil, _PP, _FF, _TH, _DD, _kk, _CH, _SS, _nn, _RR, _aa, _E, _ih, _oh, _ou (older characters: viseme_I, _O, _U, _FV, _MBP). Weights 0 to 1. Pass time to keyframe them in the active clip. For dialogue use lip_sync / add_dialogue instead of keying visemes by hand; use set_morph for expressions and single mouth poses.',
     { node: z.string(), weights: z.record(z.number().min(0).max(1)), time: z.number().min(0).optional(), clip: z.string().optional() });
 
   tool('create_armature',
@@ -134,6 +134,39 @@ function buildServer() {
     'Make an object appear or disappear at a time (visibility key; hidden objects are not drawn and have no collider). An object first hidden by a key at its start stays hidden until a visible key. Use this instead of remove_asset when something must come and go inside one scene.',
     { node: z.string(), visible: z.boolean(), time: z.number().min(0).optional().describe('Seconds on the scene timeline (default: current time)'), clip: z.string().optional() });
   tool('show_between', 'Show an object only between start and end seconds (hidden before start and after end). end is optional.', { node: z.string(), start: z.number().min(0), end: z.number().min(0).optional(), clip: z.string().optional() });
+  // ---- parenting ----
+  const followEnum = z.enum(['local', 'world']);
+  tool('set_parent',
+    'Parent one node to another, for example a gun to the hand bone: set_parent {node:"Gun", parent:"Vinnie__RightHand"}. follow "local" (default): the child moves, turns and scales with the parent (a prop held in a hand). follow "world": the child is linked but keeps its own world position while the parent moves (use with start/end, or inherit, for partial following). inherit lists which channels follow the parent: any of "position", "rotation", "scale" (overrides follow, e.g. ["position"] = follows the parent\'s position but keeps its world rotation). keep_world (default true): the child stays exactly where it is at the start time (no jump); false = it snaps to the parent (offsets position/rotation/scale are then relative to the parent, in the parent\'s own axes). start/end are seconds on the clip timeline: parented from start; with end the child is released there and keeps its world pose (pick up at 2 s, put down at 6 s: start 2, end 6). Several links per child can follow one another in time order (hand-over from one hand to the other: add the second link at the hand-over time). parent null or "none" detaches the node at start (default: the current time). The node\'s keys after the start time are replaced; while linked its position/rotation/scale keys are RELATIVE to the parent (set_keyframe / set_transform in local space use the parent\'s axes; world space still works). Works for any node, bones included, and the render uses the same links. Linked objects are not physics-simulated.',
+    { node: z.string().describe('The child, e.g. Gun'), parent: z.string().nullable().describe('The parent node (an object or a bone such as Vinnie__RightHand); null/"none" detaches'), follow: followEnum.optional(), inherit: z.array(z.enum(['position', 'rotation', 'scale'])).optional(), keep_world: z.boolean().optional(),
+      position: vec3.optional(), rotation: vec3.optional(), quaternion: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(), scale: vec3.optional(), start: z.number().min(0).optional(), end: z.number().min(0).optional(), clip: z.string().optional() });
+  tool('get_parents', 'List the parent links of the scene (child, parent, follow mode, start/end), optionally only those that involve one node.', { node: z.string().optional() });
+
+  // ---- lip sync and dialogue ----
+  tool('get_visemes', 'Show which meshes under a character have mouth viseme blendshapes (viseme_sil, _PP, _FF, _TH, _DD, _kk, _CH, _SS, _nn, _RR, _aa, _E, _ih, _oh, _ou) and how they map. Call before lip_sync on a new character.', { node: z.string().describe('Character or mesh name') });
+  tool('lip_sync',
+    'Make a character speak a line: converts the dialogue text into mouth shapes and writes viseme keys on every mesh of the character that has them (head, goatee, mask ...). With audio (a file of the audio pack, see list_audio) the line is timed to the real voice: it starts and ends where the voice is, the mouth skips pauses and opens wider on loud parts. The audio is only analysed; use set_audio or add_dialogue to also play it. start = seconds on the scene timeline where the audio plays (default: the start of an existing audio cue of that file, else 0). Without audio give start and end (seconds) or only start (length is estimated from the text). Replaces the mouth keys of that time window only, so lines can be added one after another. intensity 0..1.5 (mouth size). Explicit phones [{viseme, start, end}] can replace text for hand-tuned timing. Characters with only a JawOpen morph get jaw movement.',
+    { node: z.string(), text: z.string().optional().describe('The words spoken'), audio: z.string().optional().describe('Audio file name (the voice line)'), start: z.number().min(0).optional(), end: z.number().min(0).optional(), intensity: z.number().min(0).max(1.5).optional(), jaw: z.boolean().optional().describe('also drive JawOpen'), jaw_scale: z.number().min(0).max(2).optional(),
+      phones: z.array(z.object({ viseme: z.string(), start: z.number().min(0), end: z.number().min(0).optional(), weight: z.number().min(0).max(1.5).optional() })).optional(), clip: z.string().optional() });
+  tool('clear_lipsync', 'Remove the lip-sync (viseme) keys of a character, optionally only between from and to seconds.', { node: z.string(), from: z.number().min(0).optional(), to: z.number().min(0).optional(), clip: z.string().optional() });
+  tool('add_dialogue',
+    'One call per line of the script: places the voice audio on the timeline (if audio is given), lip-syncs the character, and adds the subtitle, all timed together. Subtitle text = text, shown with the speaker name if the style asks for it. Use this for every spoken line, then call render_video. Pass node (the speaking character) unless the line has no visible speaker.',
+    { node: z.string().optional(), speaker: z.string().optional().describe('Name shown in the subtitle, e.g. Vinnie'), text: z.string(), audio: z.string().optional(), start: z.number().min(0).optional(), end: z.number().min(0).optional(), volume: z.number().min(0).max(4).optional(), intensity: z.number().min(0).max(1.5).optional(), lipsync: z.boolean().optional(), subtitle: z.boolean().optional(), split_long: z.number().optional().describe('Split into several cues of at most this many characters (default 84)'), clip: z.string().optional() });
+
+  // ---- subtitles ----
+  tool('add_subtitles',
+    'Add a package of subtitles to THIS scene: cues [{speaker, text, start, end}] in seconds on the scene timeline (the same time as set_audio). They are burned into the frames when the video is rendered, in sync with the audio, and shown in get_screenshot (camera view). Cues with the same start and text are replaced; replace:true clears the scene\'s subtitles first. split_long splits long lines. For the whole script, call once per scene (or use add_dialogue per line).',
+    { cues: z.array(z.object({ speaker: z.string().optional(), text: z.string(), start: z.number().min(0), end: z.number().min(0) })).min(1), replace: z.boolean().optional(), split_long: z.number().optional() });
+  tool('set_subtitle_style',
+    'Set how subtitles look in every scene: font_size (fraction of the frame height, default 0.05), color, outline, outline_width, background (rgba or "" for none), position bottom|top|middle, margin, max_width (fraction of width), max_lines, speaker_names (prefix NAME:), speaker_colors {Vinnie:"#ffd24a"}, bold false. reset:true restores the defaults.',
+    { font_size: z.number().optional(), color: z.string().optional(), outline: z.string().optional(), outline_width: z.number().optional(), background: z.string().optional(), position: z.enum(['bottom', 'top', 'middle']).optional(), margin: z.number().optional(), max_width: z.number().optional(), max_lines: z.number().int().optional(), speaker_names: z.boolean().optional(), speaker_colors: z.record(z.string()).optional(), weight: z.string().optional(), font: z.string().optional(), reset: z.boolean().optional() });
+  tool('list_subtitles', 'List the subtitle cues of the current scene and the subtitle style.', {});
+  tool('clear_subtitles', 'Remove the subtitles of the current scene (optionally only those between from and to seconds).', { from: z.number().min(0).optional(), to: z.number().min(0).optional() });
+
+  // ---- like-and-subscribe clip ----
+  tool('get_promo', 'Show the stored "like and subscribe" clip (the user adds the file in the Scenes tab) and where it will be inserted in rendered videos (start, middle, end).', {});
+  tool('set_promo', 'Turn the like-and-subscribe clip on or off and choose where it is inserted: positions {start, middle, end} true/false. The middle copy goes at the scene change nearest the middle of the video.', { enabled: z.boolean().optional(), positions: z.object({ start: z.boolean().optional(), middle: z.boolean().optional(), end: z.boolean().optional() }).optional() });
+
   tool('list_audio', 'List the files of the audio pack the user opened (name, size, length in seconds).', { search: z.string().optional(), limit: z.number().int().optional(), probe: z.boolean().optional().describe('false = skip reading lengths (faster)') });
   tool('set_audio',
     'Put an audio file on THIS scene\'s timeline: start (seconds from the scene start), volume (0-4, default 1), fade_in/fade_out seconds, optional end (trim) and loop (needs end). The scene is lengthened to cover the audio unless the length is fixed. Cues mix into one soundtrack in the final video.',
@@ -198,7 +231,7 @@ function buildServer() {
     'create_armature', 'list_animations', 'apply_clip', 'set_morph', 'reset_pose', 'set_transform', 'set_keyframe',
     'clear_keyframes', 'set_clip', 'list_clips', 'seek', 'play', 'stop', 'name_scene',
     'camera_set_keys', 'camera_orbit', 'camera_clear', 'camera_get', 'set_render_settings', 'render_status',
-    'begin_scene', 'open_scene', 'list_scenes', 'delete_scene', 'reorder_scenes', 'set_visibility', 'show_between', 'list_audio', 'set_audio', 'clear_audio', 'get_scene_audio',
+    'begin_scene', 'open_scene', 'list_scenes', 'delete_scene', 'reorder_scenes', 'set_visibility', 'show_between', 'list_audio', 'set_audio', 'clear_audio', 'get_scene_audio', 'set_parent', 'get_parents', 'get_visemes', 'lip_sync', 'clear_lipsync', 'add_dialogue', 'add_subtitles', 'set_subtitle_style', 'list_subtitles', 'clear_subtitles', 'get_promo', 'set_promo',
     'set_physics', 'set_physics_world', 'simulate_physics', 'get_physics', 'clear_physics_bake',
   ]);
   server.tool('batch',

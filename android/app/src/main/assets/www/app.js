@@ -8,6 +8,9 @@ import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys } from './cl
 import { parseFbxBytes, buildArmature } from './scenebuild.js';
 import { loadRapier, inflateMesh, autoMargin, simulate } from './physics.js';
 import { normalizeKeys, cameraPoseAt, orbitKeys, renderLength, clipTime } from './camtrack.js';
+import { applyLinks, releaseAll, ownedCount, normalizeLink, addLink, removeLinkFrom, assertNoLoop, spliceKeys, worldToRel, relToWorld, decompose, activeLink, HOLD_EPS } from './parenting.js';
+import { normalizeCues, normalizeStyle, activeCue, drawCue, splitCue, shiftCues, toSRT } from './subtitles.js';
+import { resolveChannels, buildLipSync, envelopeFromSamples, voicedRange, VISEMES } from './lipsync.js';
 import { RENDER_DEFAULTS, cleanSettings, setupLighting, applyLighting, liveBox as liveBoxIn, makeResolver, applyTrack, fitLens, clipToThree } from './engine.js';
 
 /* ------------------------------------------------------------------ helpers */
@@ -29,6 +32,7 @@ const AXES_NOTE = 'X sideways (+X = right of a character that faces +Y), Y forwa
 /** Arguments of set_transform / set_keyframe in the user's axes -> engine axes (only for top-level objects or world space). */
 function engineArgs(a, name) {
   const o = find(name); if (!(o.parent === root || a.space === 'world')) return a;
+  if (a.space !== 'world' && relativeChild(name)) return a; // parented: the values are relative to the parent, in its axes
   const b = { ...a };
   if (a.position) b.position = uV(a.position);
   if (a.scale) b.scale = uS(a.scale);
@@ -112,10 +116,11 @@ function hasRig(o) { let r = false; o.traverse((c) => { if (c.isSkinnedMesh) r =
 function restPose() {
   for (const [n, r] of rest) { const o = nodes.get(n); if (!o) continue; o.position.fromArray(r.p); o.quaternion.fromArray(r.q); o.scale.fromArray(r.s); o.visible = true; }
   root.updateMatrixWorld(true);
+  linkedRestPose();
 }
 
 function clearScene() {
-  disposeAllShells();
+  releaseAll(); disposeAllShells();
   tc.detach(); selected = null;
   [...root.children].forEach((c) => root.remove(c));
   helpers.splice(0).forEach((h) => scene.remove(h));
@@ -222,7 +227,7 @@ async function addAsset(path, savedNames) {
 function removeAsset(name) {
   const o = find(name); if (o.parent !== root) throw new Error('Only top-level objects can be removed.');
   const drop = (obj) => {
-    obj.traverse((n) => { used.delete(n.name); rest.delete(n.name); for (const c of Object.values(clips)) delete c.tracks[n.name]; if (n.geometry) n.geometry.dispose(); });
+    obj.traverse((n) => { used.delete(n.name); rest.delete(n.name); for (const c of Object.values(clips)) delete c.tracks[n.name]; if (n.geometry) n.geometry.dispose(); dropLinksOf(n.name); });
     root.remove(obj);
   };
   const ri = rigs.findIndex((r) => r.object === o.name);
@@ -419,6 +424,8 @@ let space = 'local';
 function setTransform(name, a) {
   const o = find(name); const sp = a.space || 'local';
   o.parent.updateWorldMatrix(true, false);
+  const lk = scn.links.length ? activeLink(scn.links, name, poseClipTime()) : null;
+  if (lk && sp === 'world' && (lk.inherit.p || lk.inherit.r || lk.inherit.s)) { setLinkedWorld(o, lk, a); return; }
   if (sp === 'local') {
     if (a.position) o.position.fromArray(a.position);
     if (a.quaternion) o.quaternion.fromArray(a.quaternion); else if (a.rotation) o.quaternion.setFromEuler(eul(a.rotation));
@@ -433,6 +440,7 @@ function setTransform(name, a) {
     if (a.scale) { const ps = new V3(); o.parent.getWorldScale(ps); o.scale.set(a.scale[0] / ps.x, a.scale[1] / ps.y, a.scale[2] / ps.z); }
   }
   o.updateMatrixWorld(true);
+  relinkPose();
 }
 function readTransform(o, user = false) { // user: report in the user's axes (top-level objects locally, everything in world space)
   o.updateWorldMatrix(true, false);
@@ -440,8 +448,9 @@ function readTransform(o, user = false) { // user: report in the user's axes (to
   const fmt = (p, q, sc, conv) => conv
     ? { position: rnd(uV(p.toArray())), rotation_deg: rnd(eulDeg(new Q().fromArray(uQ(q.toArray()))), 2), quaternion: rnd(uQ(q.toArray()), 5), scale: rnd(uS(sc.toArray())) }
     : { position: rnd(p.toArray()), rotation_deg: rnd(eulDeg(q), 2), quaternion: rnd(q.toArray(), 5), scale: rnd(sc.toArray()) };
-  const top = o.parent === root;
-  return { node: o.name, ...(user ? { axes: AXES_NOTE } : {}), local: fmt(o.position, o.quaternion, o.scale, user && top), world: fmt(wp, wq, ws, user) };
+  const top = o.parent === root && !relativeChild(o.name);
+  const lk = scn.links.length ? activeLink(scn.links, o.name, poseClipTime()) : null;
+  return { node: o.name, ...(user ? { axes: AXES_NOTE } : {}), ...(lk ? { parented_to: lk.parent, follow: lk.follow, note: 'local values are relative to the parent' } : {}), local: fmt(o.position, o.quaternion, o.scale, user && top), world: fmt(wp, wq, ws, user) };
 }
 // numeric fields
 const fieldDefs = [['Position', 'p', 0.01], ['Rotation °', 'r', 1], ['Scale', 's', 0.01]];
@@ -488,6 +497,8 @@ function nodeInfo(o, depth, max) {
   };
   if (o.userData && o.userData.std) info.standard_bone = o.userData.std;
   if (o.morphTargetDictionary) info.morph_targets = Object.keys(o.morphTargetDictionary);
+  const lk = scn.links.filter((l) => l.child === o.name); if (lk.length) info.parent_links = lk.map(linkOut);
+  const held = scn.links.filter((l) => l.parent === o.name).map((l) => l.child); if (held.length) info.holds = held;
   const kids = o.children.filter((c) => !c.isLight);
   if (kids.length) {
     if (depth >= max) info.children_hidden = kids.length;
@@ -605,6 +616,10 @@ function sample(c, t) {
     for (const [mn, arr] of Object.entries(tr.m || {})) { const i = o.morphTargetDictionary && o.morphTargetDictionary[mn]; if (i !== undefined && arr.length) o.morphTargetInfluences[i] = lerpKeys(arr, t)[0]; }
   }
   root.updateMatrixWorld(true);
+  if (scn.links.length || ownedCount()) { // parent links are solved after the animation, in clip time (the renderer does the same)
+    try { applyLinks(scn.links, nodeGet, t); } catch (err) { log('parent links: ' + err.message); }
+    root.updateMatrixWorld(true);
+  }
 }
 function recordKey(c, node, t, ch) {
   const o = find(node); const tr = (c.tracks[node] ??= { p: [], q: [], s: [], v: [], m: {} }); const r = rest.get(node);
@@ -634,7 +649,7 @@ function syncAnimUI() {
   if (c) { $('#dur').value = c.duration; $('#fps').value = c.fps; $('#loop').checked = c.loop; $('#time').max = camView && camKeys.length ? Math.max(c.duration, renderDuration()) : c.duration; }
   syncTime(); renderKeys();
 }
-function syncTime() { $('#time').value = curTime; $('#timeval').textContent = curTime.toFixed(2) + ' s'; const ct = $('#camtime'); if (ct) ct.value = curTime; }
+function syncTime() { $('#time').value = curTime; $('#timeval').textContent = curTime.toFixed(2) + ' s'; const ct = $('#camtime'); if (ct) ct.value = curTime; try { updateSubPreview(); } catch { /* not ready yet */ } }
 function renderKeys() {
   const el = $('#keys'); el.textContent = '';
   const c = activeClip && clips[activeClip]; if (!c || !selected || !c.tracks[selected.name]) return;
@@ -731,7 +746,7 @@ $('#exportbtn').addEventListener('click', () => exportZip().then((r) => r && toa
 // Projects saved by older versions (animations/<Object>.anim.json, one global camera.json) still open as one scene.
 const native = () => (window.Android && window.Android.writeProjectFile ? window.Android : null);
 let proj = null; // {name, root, group (current scene), scenes:[names], last, written, loaded, trackOwner, restoring, timer, needsName}
-const newScn = () => ({ audio: [], physics: {}, world: {}, baked: false, stale: false }); // per-scene extras saved in scene.json
+const newScn = () => ({ audio: [], physics: {}, world: {}, baked: false, stale: false, links: [], subs: [] }); // per-scene extras saved in scene.json
 let scn = newScn();
 const audioFiles = new Map(); // audio pack: file name -> {size, mem?: Uint8Array (when there is no project folder)}
 const AUDIO_RE = /\.(wav|mp3|ogg|m4a|aac|flac|opus)$/i;
@@ -838,7 +853,7 @@ function saveProject() {
   const stamp = new Date().toISOString();
   let wrote = 0;
   if (proj.group) {
-    const scene = { format: 'fbx-animator-scene/1', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), audio: scn.audio, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, saved: stamp };
+    const scene = { format: 'fbx-animator-scene/1', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), audio: scn.audio, links: scn.links, subtitles: { cues: scn.subs }, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, saved: stamp };
     if (writeIf(`${sceneDir()}/scene.json`, scene)) wrote++;
   } else {
     const camText = JSON.stringify({ format: 'fbx-animator-camera/1', settings: rcfg, keys: camRaw }); // older projects keep one global camera file
@@ -859,7 +874,7 @@ function saveProject() {
   }
   // an object whose tracks were all cleared no longer has a file
   for (const [rel, obj] of [...proj.written]) if (!by.has(obj) && !proj.loaded.has(obj) && n.deleteProjectFile(rel)) proj.written.delete(rel);
-  const meta = { format: 'fbx-animator-project/2', name: proj.name, group: proj.group, scenes: proj.scenes, settings: { width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, updated: stamp };
+  const meta = { format: 'fbx-animator-project/2', name: proj.name, group: proj.group, scenes: proj.scenes, settings: { width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, subtitle_style: projExtra.subStyle, promo: projExtra.promo, updated: stamp };
   if (writeIf('animations/project.json', meta)) wrote++;
   if (wrote) { setProjLabel('saved ' + new Date().toLocaleTimeString()); syncScenesUI(); }
 }
@@ -929,9 +944,9 @@ async function openScene(raw) {
 }
 function readJson(rel) { const n = native(); try { const t = n.readProjectFile(rel); return t ? JSON.parse(t) : null; } catch { return null; } }
 function sceneInfo(name) {
-  if (name === proj.group) return { name, current: true, objects: sceneObjects().length, duration: +renderDuration().toFixed(2), camera_keys: camKeys.length, audio_cues: scn.audio.length, physics_baked: scn.baked, physics_stale: scn.stale };
+  if (name === proj.group) return { name, current: true, objects: sceneObjects().length, duration: +renderDuration().toFixed(2), camera_keys: camKeys.length, audio_cues: scn.audio.length, subtitles: scn.subs.length, parent_links: scn.links.length, physics_baked: scn.baked, physics_stale: scn.stale };
   const sj = readJson(`animations/${name}/scene.json`);
-  return sj ? { name, objects: (sj.objects || []).length, duration: sj.duration, camera_keys: (sj.camera || []).length, audio_cues: (sj.audio || []).length, physics_baked: !!(sj.physics && sj.physics.baked), physics_stale: !!(sj.physics && sj.physics.stale) } : { name, missing: true };
+  return sj ? { name, objects: (sj.objects || []).length, duration: sj.duration, camera_keys: (sj.camera || []).length, audio_cues: (sj.audio || []).length, subtitles: ((sj.subtitles && sj.subtitles.cues) || []).length, parent_links: (sj.links || []).length, physics_baked: !!(sj.physics && sj.physics.baked), physics_stale: !!(sj.physics && sj.physics.stale) } : { name, missing: true };
 }
 function listScenes() {
   requireProject();
@@ -965,7 +980,8 @@ async function openProjectScene() {
   const found = files.map((f) => f.path.match(/^animations\/([^/]+)\/scene\.json$/)).filter(Boolean).map((m) => m[1]);
   p.scenes = [...(meta.scenes || []).filter((s) => found.includes(s)), ...found.filter((s) => !(meta.scenes || []).includes(s))];
   if (meta.settings) rcfg = cleanSettings(meta.settings, rcfg);
-  indexAudio(files);
+  projExtra = { subStyle: meta.subtitle_style && typeof meta.subtitle_style === 'object' ? meta.subtitle_style : {}, promo: cleanPromo(meta.promo) };
+  indexAudio(files); syncPromoUI();
   if (p.scenes.length) {
     const first = p.scenes.includes(meta.group) ? meta.group : p.scenes[0];
     p.group = first;
@@ -988,7 +1004,7 @@ async function restoreScene(name) {
     if (sj) {
       rcfg = cleanSettings({ ...(sj.settings || {}), width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, RENDER_DEFAULTS);
       camRaw = Array.isArray(sj.camera) ? sj.camera : []; camKeys = camRaw.length ? normalizeKeys(camRaw) : [];
-      scn = { ...newScn(), audio: Array.isArray(sj.audio) ? sj.audio : [], physics: {}, world: (sj.physics && sj.physics.world) || {}, baked: !!(sj.physics && sj.physics.baked), stale: !!(sj.physics && sj.physics.stale) };
+      scn = { ...newScn(), audio: Array.isArray(sj.audio) ? sj.audio : [], links: cleanLinks(sj.links), subs: cleanSubs(sj.subtitles && sj.subtitles.cues), physics: {}, world: (sj.physics && sj.physics.world) || {}, baked: !!(sj.physics && sj.physics.baked), stale: !!(sj.physics && sj.physics.stale) };
       lightsFor();
     } else if (!name) {
       const d = readJson('animations/camera.json');
@@ -1153,19 +1169,24 @@ function cameraShot(a) {
   const bg = scene.background.getHex(); scene.background.set(rcfg.background);
   const pr = renderer.getPixelRatio(); renderer.setPixelRatio(1); renderer.setSize(w, h, false);
   let url;
-  try { fitLens(dirCam, new THREE.Box3().setFromObject(root)); renderer.render(scene, dirCam); url = canvas.toDataURL('image/jpeg', 0.85); }
+  try {
+    fitLens(dirCam, new THREE.Box3().setFromObject(root)); renderer.render(scene, dirCam);
+    const cue = scn.subs.length ? activeCue(scn.subs, t) : null;
+    if (cue) { const o = document.createElement('canvas'); o.width = canvas.width; o.height = canvas.height; const x = o.getContext('2d'); x.drawImage(canvas, 0, 0); drawCue(x, cue, projExtra.subStyle, o.width, o.height); url = o.toDataURL('image/jpeg', 0.85); }
+    else url = canvas.toDataURL('image/jpeg', 0.85);
+  }
   finally {
     renderer.setPixelRatio(pr); resize(); scene.background.set(bg); hide.forEach((o, i) => { o.visible = keep[i]; });
     const c = renderClip(); curTime = keepT; if (c) sample(c, clipTime(keepT, c)); syncTime();
   }
-  return { image: url.split(',')[1], mime: 'image/jpeg', view: 'camera', width: w, height: h, time: t, duration: renderDuration(), note: 'Shadows are drawn only in the final render.' };
+  return { image: url.split(',')[1], mime: 'image/jpeg', view: 'camera', width: w, height: h, time: t, duration: renderDuration(), note: 'Shadows are drawn only in the final render.' + (scn.subs.length ? ' Subtitles are shown as they will be burned in.' : '') };
 }
 
 /* ---- render package: every saved scene of the project ---- */
 // One zip for the render machine: manifest.json, the engine files of THIS app (so the render uses the very same code),
 // a recipe per scene (assets used, saved rig, keyframes incl. visibility and physics results, camera), the FBX assets and
 // textures those scenes use, and the audio files used by the cues. Only what the scenes use is packed.
-const ENGINE_FILES = ['camtrack.js', 'engine.js', 'rigmath.js', 'scenebuild.js', 'clipmath.js', 'renderer/render.html', 'renderer/render.js', 'renderer/render.mjs', 'renderer/plan.mjs', 'renderer/mux.mjs', 'renderer/status.mjs', 'renderer/package.json'];
+const ENGINE_FILES = ['parenting.js', 'subtitles.js', 'renderer/promo.mjs', 'camtrack.js', 'engine.js', 'rigmath.js', 'scenebuild.js', 'clipmath.js', 'renderer/render.html', 'renderer/render.js', 'renderer/render.mjs', 'renderer/plan.mjs', 'renderer/mux.mjs', 'renderer/status.mjs', 'renderer/package.json'];
 const sceneOff = new Set(); // scenes unticked in the Scenes tab are left out of the render
 const urlBytes = async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(`Cannot read ${u} (${r.status})`); return new Uint8Array(await r.arrayBuffer()); };
 
@@ -1176,7 +1197,7 @@ async function buildProjectPackage(opt = {}, step = () => {}) {
   const unknown = wanted.filter((s) => !proj.scenes.includes(s)); if (unknown.length) throw new Error('Unknown scene(s): ' + unknown.join(', '));
   const fps = rcfg.fps; const ordered = proj.scenes.filter((s) => wanted.includes(s));
   const projFiles = JSON.parse(native().listProject()); const problems = [], notes = [];
-  const files = {}; const scenesOut = []; const audio = []; const assetRels = new Set(); const cats = new Set(); let start = 0;
+  const files = {}; const scenesOut = []; const subsOut = []; const audio = []; const assetRels = new Set(); const cats = new Set(); let start = 0;
   for (const [i, name] of ordered.entries()) {
     const dir = `animations/${name}`; const sj = readJson(`${dir}/scene.json`); const before = problems.length;
     if (!sj) { problems.push(`${name}: no saved data`); continue; }
@@ -1197,10 +1218,11 @@ async function buildProjectPackage(opt = {}, step = () => {}) {
       const other = [...seen.keys()].filter((k) => k !== clipName); if (other.length) notes.push(`${name}: clip(s) ${other.join(', ')} are not rendered (only "${clipName}" plays; set_render_settings clip chooses it)`);
     }
     const frames = Math.max(1, Math.round(sj.duration * fps)); const id = `${String(i + 1).padStart(3, '0')}_${name}`;
-    const recipe = { format: 'fbx-animator-scene/1', id, name, duration: sj.duration, settings: sj.settings || {}, objects: (sj.objects || []).map(({ physics, ...o }) => o), clip: clipName ? merged : null, camera: normalizeKeys(sj.camera) };
+    const recipe = { format: 'fbx-animator-scene/1', id, name, duration: sj.duration, settings: sj.settings || {}, objects: (sj.objects || []).map(({ physics, ...o }) => o), clip: clipName ? merged : null, camera: normalizeKeys(sj.camera), links: cleanLinks(sj.links) };
     files[`scenes/${id}/scene.json`] = strToU8(JSON.stringify(recipe));
     for (const o of sj.objects) { assetRels.add(o.asset); cats.add(o.cat); }
     for (const c of sj.audio || []) audio.push({ file: 'audio/' + c.file, start: +(start / fps + c.start).toFixed(4), volume: c.volume, fade_in: c.fade_in, fade_out: c.fade_out, end: c.end == null ? null : +(start / fps + c.end).toFixed(4), loop: !!c.loop });
+    { const end = (start + frames) / fps; for (const c of shiftCues(cleanSubs(sj.subtitles && sj.subtitles.cues), start / fps)) if (c.start < end) subsOut.push({ ...c, end: Math.min(c.end, +end.toFixed(3)) }); }
     scenesOut.push({ id, name, path: `scenes/${id}/scene.json`, duration: sj.duration, frames, start_frame: start, shadows: !(sj.settings && sj.settings.shadows === false) });
     start += frames;
   }
@@ -1213,12 +1235,15 @@ async function buildProjectPackage(opt = {}, step = () => {}) {
   }
   for (const t of texFiles.filter((x) => cats.has(x.cat))) { files['assets/' + t.rel] = [await extract(t.path), { level: 0 }]; textures.push({ path: 'assets/' + t.rel, cat: t.cat, base: t.base }); }
   for (const f of new Set(audio.map((a) => a.file))) { step('Packing audio…'); files[f] = [await audioBytes(f.slice(6)), { level: 0 }]; }
+  const promo = await packPromo(files, notes);
   step('Packing engine…');
   for (const f of ENGINE_FILES) files['engine/' + f] = await urlBytes('./' + f);
   const manifest = {
     format: 'fbx-animator-render/2', created: new Date().toISOString(), project: proj.name, job: opt.job || '', three_version: '0.170.0',
     settings: { width: rcfg.width, height: rcfg.height, fps, background: rcfg.background, shadows: scenesOut.every((s) => s.shadows), ambient_intensity: rcfg.ambient_intensity, sun_intensity: rcfg.sun_intensity, sun_position: rcfg.sun_position },
     scenes: scenesOut, total_frames: start, audio, textures,
+    ...(subsOut.length ? { subtitles: { cues: subsOut, style: normalizeStyle(projExtra.subStyle) } } : {}),
+    ...(promo ? { promo } : {}),
   };
   files['manifest.json'] = strToU8(JSON.stringify(manifest));
   step('Compressing…'); await sleep(20);
@@ -1440,6 +1465,11 @@ $('#pkgbtn').addEventListener('click', async () => {
   } catch (err) { toast(err.message); }
 });
 $('#addscene').addEventListener('click', () => { try { const r = beginScene($('#newscene').value); $('#newscene').value = ''; toast('Scene started: ' + r.scene); syncScenesUI(); } catch (err) { toast(err.message); } });
+$('#promobtn').addEventListener('click', () => $('#promoin').click());
+$('#promoin').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) storePromo(f).catch((err) => toast(err.message)); e.target.value = ''; });
+$('#promoon').addEventListener('change', (e) => { try { setPromo({ enabled: e.target.checked }); } catch (err) { toast(err.message); } });
+['start', 'middle', 'end'].forEach((k) => $('#promo-' + k).addEventListener('change', (e) => { try { setPromo({ positions: { [k]: e.target.checked } }); } catch (err) { toast(err.message); } }));
+$('#promoclear').addEventListener('click', () => { const n = native(); if (projExtra.promo && n) n.deleteProjectFile('promo/' + projExtra.promo.file); projExtra.promo = null; saveSoon(); syncPromoUI(); toast('Clip removed.'); });
 $('#audiobtn').addEventListener('click', () => $('#audioin').click());
 $('#audioin').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) openAudioZip(f).catch((err) => toast(err.message)); e.target.value = ''; });
 $('#vidrefresh').addEventListener('click', () => refreshVideos());
@@ -1622,7 +1652,8 @@ async function simulatePhysics(a = {}) {
   const c = getClip(); const fps = Math.max(1, rcfg.fps || 30);
   const from = Math.max(0, +a.from || 0); const to = Math.max(from + 1 / fps, a.to != null ? +a.to : Math.max(c.duration, from + 1 / fps));
   const F = Math.round((to - from) * fps); if (F > 60 * 600) throw new Error('That range is too long to simulate in one go (limit 10 minutes); use from/to.');
-  ensureShells(); const objs = physObjects().filter((o) => colData.has(o.name));
+  ensureShells(); const linkedKids = new Set(scn.links.map((l) => l.child)); // a parented object follows its parent, so it is not simulated
+  const objs = physObjects().filter((o) => colData.has(o.name) && !linkedKids.has(o.name));
   if (!objs.length) throw new Error('No objects with colliders.');
   setStatus('Loading physics engine…'); const R = await loadRapier();
   const upm = unitsPerMeter(); const W = scn.world || {};
@@ -1633,7 +1664,7 @@ async function simulatePhysics(a = {}) {
     const eff = effective(o.name), d = colData.get(o.name), h = hipsOf(o.name); const rig = !!(h && d.rig && d.rig.length);
     return { o, eff, d, h, rig, name: o.name, tg: { p: new Float64Array(3 * (F + 1)), q: new Float64Array(4 * (F + 1)), vis: new Uint8Array(F + 1) },
       poses: rig ? new Float64Array((F + 1) * d.rig.length * 7) : null, hipsLocal: rig ? new Float64Array(3 * (F + 1)) : null, ref: {} };
-  }).filter((x) => x.eff.collider);
+  }).filter((x) => x.eff.collider && !linkedKids.has(x.name));
   // collision shapes come from the scene as it is at the start of the range (so they are wherever the meshes really are)
   for (const x of info) {
     if (x.rig) { x.shape = { type: 'rig', parts: x.d.rig.map((P) => ({ kind: P.kind, r: P.r, hh: P.hh, h: P.h })), poses: x.poses }; continue; }
@@ -1710,7 +1741,252 @@ function setPhysicsWorld(a) {
   return { world: { gravity: scn.world.gravity ?? 9.81, units_per_meter: unitsPerMeter(), floor_y: scn.world.floor_y ?? null } };
 }
 
+/* ------------------------------------------------------------------ parenting (links), lip sync, subtitles, promo clip */
+// Parenting: scn.links = [{child, parent, follow, inherit, start, end}] in clip time; parenting.js solves them after every sample (and the renderer does the same).
+const nodeGet = (n) => nodes.get(n) || null;
+const poseClipTime = () => { const c = renderClip() || (activeClip && clips[activeClip]); return c && camView ? clipTime(curTime, c) : curTime; };
+const relativeChild = (name) => { const l = scn.links.length ? activeLink(scn.links, name, poseClipTime()) : null; return !!(l && (l.inherit.p || l.inherit.r || l.inherit.s)); };
+const linkOut = (l) => ({ child: l.child, parent: l.parent, follow: l.follow, inherits: [l.inherit.p && 'position', l.inherit.r && 'rotation', l.inherit.s && 'scale'].filter(Boolean), start: l.start, end: l.end });
+function cleanLinks(list) { const out = []; for (const l of Array.isArray(list) ? list : []) { try { out.push(normalizeLink({ ...l, follow: undefined, inherit: l.inherit })); } catch { /* skip a broken record */ } } return out; }
+function dropLinksOf(name) { if (scn.links.some((l) => l.child === name || l.parent === name)) scn.links = scn.links.filter((l) => l.child !== name && l.parent !== name); }
+function relinkPose() { if (!scn.links.length) return; try { applyLinks(scn.links, nodeGet, poseClipTime()); } catch (err) { log('parent links: ' + err.message); } root.updateMatrixWorld(true); }
+/** Rest pose with linked children: a child whose link is active at 0 shows its first keys (they are relative to its parent). */
+function linkedRestPose() {
+  if (!scn.links.length) return;
+  const c = renderClip() || (activeClip && clips[activeClip]);
+  if (c) for (const l of scn.links) {
+    if (!(l.start <= 1e-9)) continue; const tr = c.tracks[l.child], o = nodes.get(l.child); if (!tr || !o) continue;
+    if (tr.p.length) o.position.fromArray(lerpKeys(tr.p, 0)); if (tr.q.length) o.quaternion.fromArray(slerpKeys(tr.q, 0)); if (tr.s.length) o.scale.fromArray(lerpKeys(tr.s, 0));
+  }
+  try { applyLinks(scn.links, nodeGet, 0); } catch (err) { log('parent links: ' + err.message); }
+  root.updateMatrixWorld(true);
+}
+/** set_transform in world space on a parented child: convert the wanted world pose into values relative to the parent. */
+function setLinkedWorld(o, lk, a) {
+  const P = nodes.get(lk.parent); P.updateWorldMatrix(true, false); o.updateWorldMatrix(true, false);
+  const cur = decompose(o.matrixWorld.elements.slice()); let wq = cur.q;
+  if (a.quaternion) wq = a.quaternion; else if (a.rotation) wq = new Q().setFromEuler(eul(a.rotation)).toArray();
+  const W = new THREE.Matrix4().compose(new V3(...(a.position || cur.p)), new Q(...wq), new V3(...(a.scale || cur.s)));
+  const rel = worldToRel(P.matrixWorld.elements.slice(), W.elements.slice(), lk.inherit);
+  o.position.fromArray(rel.p); o.quaternion.fromArray(rel.q); o.scale.fromArray(rel.s);
+  o.updateMatrixWorld(true); relinkPose();
+}
+const idRel = () => ({ p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] });
+const ancestorsOf = (n) => { const out = []; for (let o = nodes.get(n); o && o !== root; o = o.parent) out.push(o.name); return out; };
+const trackOf = (c, name) => (c.tracks[name] ??= { p: [], q: [], s: [], v: [], m: {} });
+const valueAt = (tr, k, t, fallback) => (tr[k].length ? (k === 'q' ? slerpKeys(tr[k], t) : lerpKeys(tr[k], t)) : fallback);
+/** From time t the child is free again: write its world pose as plain keys (and hold the relative values until then). */
+function releaseKeys(c, name, t, local, heldRel) {
+  const tr = trackOf(c, name);
+  for (const k of ['p', 'q', 's']) {
+    const add = []; if (heldRel && t > 2 * HOLD_EPS) add.push([t - HOLD_EPS, ...heldRel[k]]);
+    add.push([t, ...local[k]]);
+    tr[k] = spliceKeys(tr[k], t - HOLD_EPS, Infinity, add);
+  }
+}
+function setParent(a) {
+  const c = getClip(a.clip); const child = find(a.node);
+  const none = a.parent == null || a.parent === '' || String(a.parent).toLowerCase() === 'none';
+  const t0 = Math.max(0, +(a.start ?? a.time ?? (none ? poseClipTime() : 0)) || 0);
+  const keepT = curTime;
+  const finish = (extra) => { relinkPose(); seek(keepT); syncAnimUI(); saveSoon(); return extra; };
+  if (none) { // detach from time t0
+    const prev = activeLink(scn.links, a.node, t0); if (!prev) throw new Error(`"${a.node}" is not parented at ${t0} s.`);
+    sample(c, t0); child.updateWorldMatrix(true, false); const G = child.parent; G.updateWorldMatrix(true, false);
+    const local = decompose(new THREE.Matrix4().multiplyMatrices(new THREE.Matrix4().copy(G.matrixWorld).invert(), child.matrixWorld).elements.slice());
+    const tr = trackOf(c, a.node); const held = {}; for (const k of ['p', 'q', 's']) held[k] = valueAt(tr, k, Math.max(0, t0 - HOLD_EPS), child[{ p: 'position', q: 'quaternion', s: 'scale' }[k]].toArray());
+    releaseKeys(c, a.node, t0, local, held);
+    scn.links = removeLinkFrom(scn.links, a.node, t0).links; c.duration = Math.max(c.duration, t0);
+    return finish({ node: a.node, detached_from: prev.parent, at: t0, note: 'Now at the same world position, free of the parent. Keys of this node after that time were replaced.' });
+  }
+  find(a.parent);
+  const link = normalizeLink({ child: a.node, parent: a.parent, follow: a.follow, inherit: a.inherit, start: t0, end: a.end });
+  assertNoLoop(addLink(scn.links, link).links, ancestorsOf);
+  // world matrices of both at the moment the link starts, with the links as they are now
+  sample(c, t0); const P = nodes.get(a.parent); P.updateWorldMatrix(true, false); child.updateWorldMatrix(true, false);
+  const inh = link.inherit; let rel = worldToRel(P.matrixWorld.elements.slice(), child.matrixWorld.elements.slice(), inh);
+  if (a.keep_world === false) { const id = idRel(); if (inh.p) rel.p = id.p; if (inh.r) rel.q = id.q; if (inh.s) rel.s = id.s; }
+  const conv = (inherited, userFn, v) => (inherited ? v : userFn(v)); // values of channels that are NOT inherited are world values: user axes
+  if (a.position) rel.p = conv(inh.p, uV, a.position);
+  if (a.quaternion) rel.q = conv(inh.r, uQ, a.quaternion); else if (a.rotation) { const q = new Q().setFromEuler(eul(a.rotation)).toArray(); rel.q = conv(inh.r, uQ, q); }
+  if (a.scale) rel.s = conv(inh.s, uS, a.scale);
+  const tr = trackOf(c, a.node); const cur = rest.get(a.node) || { p: child.position.toArray(), q: child.quaternion.toArray(), s: child.scale.toArray() };
+  for (const k of ['p', 'q', 's']) {
+    const add = []; const before = valueAt(tr, k, Math.max(0, t0 - HOLD_EPS), cur[k]);
+    if (t0 > 2 * HOLD_EPS) add.push([t0 - HOLD_EPS, ...before]);
+    add.push([t0, ...rel[k]]); if (link.end != null) add.push([link.end - HOLD_EPS, ...rel[k]]);
+    tr[k] = spliceKeys(tr[k], t0 - HOLD_EPS, Infinity, add);
+  }
+  const prevLink = activeLink(scn.links, a.node, t0);
+  scn.links = addLink(scn.links, link).links; c.duration = Math.max(c.duration, t0);
+  if (link.end != null) { // timed link: at the end the child keeps the world pose it had, and is free
+    sample(c, link.end); const Pe = nodes.get(a.parent); Pe.updateWorldMatrix(true, false); const G = child.parent; G.updateWorldMatrix(true, false);
+    const Wc = relToWorld(Pe.matrixWorld.elements.slice(), rel, inh);
+    const local = decompose(new THREE.Matrix4().multiplyMatrices(new THREE.Matrix4().copy(G.matrixWorld).invert(), new THREE.Matrix4().fromArray(Wc)).elements.slice());
+    for (const k of ['p', 'q', 's']) tr[k] = spliceKeys(tr[k], link.end, link.end, [[link.end, ...local[k]]]);
+    c.duration = Math.max(c.duration, link.end);
+  }
+  return finish({ ...linkOut(link), clip: c.name, replaced_link: prevLink ? linkOut(prevLink) : undefined, keep_world: a.keep_world !== false,
+    note: link.follow === 'world' ? 'The child keeps its own world position while the parent moves. Its keys are world values.' : 'The child now moves with the parent. Its position/rotation/scale keys from here on are relative to the parent (set_transform / set_keyframe on it use the parent\'s axes). Keys of this node after the start time were replaced.' });
+}
+function getParents(a = {}) {
+  const list = scn.links.filter((l) => !a.node || l.child === a.node || l.parent === a.node);
+  return { links: list.map(linkOut), count: list.length, note: 'Times are clip seconds. follow: local = moves with the parent, world = keeps its world position, partial = only the listed channels follow.' };
+}
+
+// Lip sync: viseme blendshapes (viseme_sil, _PP, _FF, _TH, _DD, _kk, _CH, _SS, _nn, _RR, _aa, _E, _ih, _oh, _ou) driven from dialogue text (+ the audio's loudness).
+function visemeMeshes(nodeName) {
+  const o = find(nodeName); const out = [];
+  o.traverse((m) => { if (m.morphTargetDictionary) { const res = resolveChannels(Object.keys(m.morphTargetDictionary)); if (res.has || res.jaw) out.push({ mesh: m, res }); } });
+  return out;
+}
+function getVisemes(a) {
+  const ms = visemeMeshes(a.node);
+  return { node: a.node, visemes: VISEMES, meshes: ms.map(({ mesh, res }) => ({ mesh: mesh.name, viseme_shapes: res.has, mapped: Object.keys(res.map), missing: res.missing, substituted: res.substituted, jaw_open: res.jaw || null })),
+    note: ms.length ? 'lip_sync writes mouth keys on every mesh listed here.' : 'No viseme or JawOpen morph targets under this node. Use a character with viseme blendshapes (get_hierarchy shows morph_targets).' };
+}
+const envCache = new Map();
+async function audioEnvelope(file) {
+  if (envCache.has(file)) return envCache.get(file);
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) throw new Error('This device cannot decode audio for lip sync. Pass start and end instead of audio.');
+  const bytes = await audioBytes(file); const ctx = new AC();
+  try {
+    const buf = await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    const mono = new Float32Array(buf.length); const n = buf.numberOfChannels;
+    for (let ch = 0; ch < n; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < d.length; i++) mono[i] += d[i] / n; }
+    const r = envelopeFromSamples(mono, buf.sampleRate, 0.01); r.duration = buf.duration; envCache.set(file, r); return r;
+  } finally { try { ctx.close(); } catch { /* ignore */ } }
+}
+async function lipSync(a) {
+  const c = getClip(a.clip); const ms = visemeMeshes(a.node);
+  if (!ms.length) throw new Error(`"${a.node}" has no viseme/JawOpen morph targets. Call get_visemes to check, or use set_morph by hand.`);
+  if (!a.text && !(Array.isArray(a.phones) && a.phones.length)) throw new Error('lip_sync needs the dialogue text (or phones).');
+  let env = null, hop = 0.01, file = null;
+  if (a.audio) { file = findAudio(a.audio); const e = await audioEnvelope(file); env = e.env; hop = e.hop; }
+  let start = a.start != null ? +a.start : null;
+  if (start == null) { const cue = file && scn.audio.find((q) => q.file === file); start = cue ? cue.start : 0; }
+  const out = []; let last = null;
+  for (const { mesh, res } of ms) {
+    const useJaw = res.jaw && (!res.has || a.jaw === true) ? res.jaw : null;
+    const r = buildLipSync({ text: a.text, phones: a.phones, start, end: a.end, env, envHop: hop, intensity: a.intensity, channels: res.map, jaw: useJaw, jawScale: a.jaw_scale, trimToVoice: a.trim_to_voice });
+    last = r; const tr = trackOf(c, mesh.name); tr.m ??= {};
+    const lo = r.from - 0.25, hi = r.to + 0.3;
+    const names = new Set([...Object.values(res.map), ...(useJaw ? [useJaw] : [])]);
+    for (const nm of names) { const arr = (tr.m[nm] ??= []); const keys = r.keys.get(nm) || []; tr.m[nm] = spliceKeys(arr, lo, hi, keys); }
+    out.push({ mesh: mesh.name, channels: names.size, keys: [...r.keys.values()].reduce((s, k) => s + k.length, 0), jaw: useJaw || undefined, substituted: res.substituted.length ? res.substituted : undefined });
+  }
+  c.duration = Math.max(c.duration, last.to + 0.3); activeClip = c.name; syncAnimUI(); seek(Math.min(curTime, c.duration)); saveSoon();
+  return { node: a.node, clip: c.name, from: +last.from.toFixed(3), to: +last.to.toFixed(3), audio: file || undefined, voiced: last.voiced || undefined, timing: last.voiced ? 'from the audio' : last.estimated ? 'estimated from the text' : 'from start/end',
+    meshes: out, mouth_shapes: last.phones.filter((p) => p.kind !== 'pause').slice(0, 60).map((p) => `${p.v}@${p.start.toFixed(2)}`).join(' '), warnings: last.warnings.length ? last.warnings : undefined,
+    note: 'Keys replace the mouth keys of this time window only. Re-run with other start/end/intensity to adjust, or clear_lipsync.' };
+}
+function clearLipSync(a) {
+  const c = getClip(a.clip); const lo = a.from != null ? +a.from : 0, hi = a.to != null ? +a.to : Infinity; let n = 0;
+  for (const { mesh, res } of visemeMeshes(a.node)) {
+    const tr = c.tracks[mesh.name]; if (!tr || !tr.m) continue;
+    for (const nm of new Set([...Object.values(res.map), ...(res.jaw ? [res.jaw] : [])])) if (tr.m[nm]) { const before = tr.m[nm].length; tr.m[nm] = tr.m[nm].filter((k) => k[0] < lo - 1e-6 || k[0] > hi + 1e-6); if (lo === 0 && hi === Infinity) delete tr.m[nm]; n += before - (tr.m[nm] ? tr.m[nm].length : 0); }
+  }
+  syncAnimUI(); seek(curTime); saveSoon(); return { node: a.node, removed_keys: n };
+}
+
+// Subtitles: cues are on the scene's timeline (seconds from the scene start); the render burns them into the frames, joined across scenes.
+function cleanSubs(list) { try { return normalizeCues(list); } catch { return []; } }
+let projExtra = { subStyle: {}, promo: null };
+const subtitleOut = () => ({ cues: scn.subs, style: normalizeStyle(projExtra.subStyle), count: scn.subs.length });
+function addSubtitles(a) {
+  let list = Array.isArray(a.cues) ? a.cues : []; if (!list.length) throw new Error('cues must be a list of {speaker, text, start, end} (seconds on this scene\'s timeline).');
+  let cues = normalizeCues(list); if (a.split_long) cues = cues.flatMap((q) => splitCue(q, +a.split_long > 10 ? +a.split_long : 84));
+  const key = (q) => `${q.start.toFixed(2)}|${q.text}`;
+  const keep = a.replace ? [] : scn.subs.filter((o) => !cues.some((q) => key(q) === key(o)));
+  scn.subs = normalizeCues([...keep, ...cues]); saveSoon(); syncTime();
+  const over = []; for (let i = 1; i < scn.subs.length; i++) if (scn.subs[i].start < scn.subs[i - 1].end - 1e-3) over.push(`${scn.subs[i - 1].text.slice(0, 18)}… / ${scn.subs[i].text.slice(0, 18)}…`);
+  return { added: cues.length, total: scn.subs.length, scene_length: +renderDuration().toFixed(2), overlaps: over.length ? over : undefined, note: over.length ? 'Overlapping cues: the later one is shown while both are active.' : undefined };
+}
+function setSubtitleStyle(a) {
+  const keys = ['fontSize', 'font', 'weight', 'color', 'outline', 'outlineWidth', 'background', 'position', 'margin', 'maxWidth', 'speakerNames', 'speakerColors', 'maxLines'];
+  const map = { font_size: 'fontSize', outline_width: 'outlineWidth', max_width: 'maxWidth', speaker_names: 'speakerNames', speaker_colors: 'speakerColors', max_lines: 'maxLines', bold: null };
+  const next = { ...projExtra.subStyle };
+  for (const [k, v] of Object.entries(a)) { const kk = k in map ? map[k] : k; if (kk && keys.includes(kk) && v !== undefined) next[kk] = v; }
+  if (a.reset) { projExtra.subStyle = {}; } else projExtra.subStyle = normalizeStyle(next);
+  saveSoon(); syncTime(); return { style: normalizeStyle(projExtra.subStyle), note: 'Applies to every scene of the render and to the camera preview.' };
+}
+function clearSubtitles(a = {}) {
+  const lo = a.from != null ? +a.from : 0, hi = a.to != null ? +a.to : Infinity; const before = scn.subs.length;
+  scn.subs = scn.subs.filter((q) => q.end <= lo || q.start >= hi); saveSoon(); syncTime(); return { removed: before - scn.subs.length, remaining: scn.subs.length };
+}
+function subtitlesFile() { return { name: `${(proj && proj.group) || 'scene'}.srt`, srt: toSRT(scn.subs, projExtra.subStyle) }; }
+const subPreview = () => document.getElementById('subpreview');
+function updateSubPreview() {
+  const el = subPreview(); if (!el) return;
+  const cue = camView && scn.subs.length ? activeCue(scn.subs, curTime) : null;
+  if (!cue) { el.style.display = 'none'; return; }
+  const st = normalizeStyle(projExtra.subStyle); const h = view.clientHeight;
+  el.textContent = st.speakerNames && cue.speaker ? `${cue.speaker.toUpperCase()}: ${cue.text}` : cue.text;
+  const m = Math.round((st.margin + 0.04) * h); const pos = st.position === 'top' ? `top:${m}px` : st.position === 'middle' ? 'top:45%' : `bottom:${m}px`;
+  el.style.cssText = `display:block;font-size:${Math.max(10, Math.round(st.fontSize * h))}px;color:${(cue.speaker && st.speakerColors[cue.speaker]) || st.color};background:${st.background || 'transparent'};${pos}`;
+}
+// A dialogue line in one go: audio cue (if the file is given and not placed yet) + lip sync + subtitle.
+async function addDialogue(a) {
+  if (!a.text) throw new Error('add_dialogue needs the line of dialogue as text.');
+  const out = {}; const start = a.start != null ? +a.start : 0; let file = null;
+  if (a.audio) { file = findAudio(a.audio); if (!scn.audio.some((q) => q.file === file && Math.abs(q.start - start) < 1e-3)) out.audio = (await setAudio({ file, start, volume: a.volume, label: a.speaker ? `${a.speaker}` : undefined })).cue; }
+  let from = start, to = a.end != null ? +a.end : null;
+  if (a.lipsync !== false && a.node) { const r = await lipSync({ node: a.node, text: a.text, audio: file, start, end: a.end, intensity: a.intensity, clip: a.clip }); out.lip_sync = { from: r.from, to: r.to, timing: r.timing, meshes: r.meshes.length, warnings: r.warnings }; from = r.from; to = r.to; }
+  else if (file) { const e = await audioEnvelope(file); const vr = voicedRangeOf(e); if (vr) { from = start + vr.from; to = a.end != null ? +a.end : start + vr.to; } else to = to ?? start + (e.duration || 2); }
+  if (to == null || !(to > from)) throw new Error('Give end (or audio / a character with visemes) so the subtitle has a length.');
+  if (a.subtitle !== false) out.subtitle = addSubtitles({ cues: [{ speaker: a.speaker, text: a.text, start: Math.max(0, from - 0.05), end: to + 0.2 }], split_long: a.split_long });
+  return { ...out, from: +from.toFixed(3), to: +to.toFixed(3) };
+}
+const voicedRangeOf = (e) => voicedRange(e.env, e.hop);
+
+// "Like and subscribe" clip: stored in the project folder (promo/<file>), inserted at the start / middle / end of the rendered video.
+const PROMO_RE = /\.(mp4|mov|m4v|webm|mkv)$/i;
+function cleanPromo(p) { if (!p || !p.file || !/^[^/\\]+$/.test(p.file)) return null; return { file: p.file, size: p.size || 0, enabled: p.enabled !== false, positions: { start: !p.positions || p.positions.start !== false, middle: !p.positions || p.positions.middle !== false, end: !p.positions || p.positions.end !== false } }; }
+function promoOut() { const p = projExtra.promo; return p ? { file: p.file, size_mb: +(p.size / 1048576).toFixed(2), enabled: p.enabled, positions: p.positions } : null; }
+function syncPromoUI() {
+  const el = $('#promosum'); if (!el) return; const p = projExtra.promo;
+  el.textContent = p ? `${p.file} (${(p.size / 1048576).toFixed(1)} MB) · ${p.enabled ? ['start', 'middle', 'end'].filter((k) => p.positions[k]).join(' + ') || 'no position chosen' : 'off'}` : 'No clip stored yet.';
+  const en = $('#promoon'); if (en) { en.checked = !!(p && p.enabled); en.disabled = !p; }
+  for (const k of ['start', 'middle', 'end']) { const b = $('#promo-' + k); if (b) { b.checked = !p || p.positions[k]; b.disabled = !p; } }
+  const rm = $('#promoclear'); if (rm) rm.disabled = !p;
+}
+async function storePromo(file) {
+  const n = native(); if (!n || !proj || !n.writeProjectBinary) throw new Error('Open a project folder first: the clip is stored in it.');
+  if (!PROMO_RE.test(file.name)) throw new Error('Choose a video file (mp4, mov, m4v, webm or mkv).');
+  if (file.size > 80 * 1048576) throw new Error('That clip is over 80 MB. Use a shorter or more compressed clip.');
+  const bytes = new Uint8Array(await file.arrayBuffer()); const base = 'like_and_subscribe.' + file.name.split('.').pop().toLowerCase();
+  if (projExtra.promo && projExtra.promo.file !== base) n.deleteProjectFile('promo/' + projExtra.promo.file);
+  const res = n.writeProjectBinary('promo/' + base, b64(bytes)); if (res !== 'ok') throw new Error('Could not save the clip: ' + res);
+  projExtra.promo = cleanPromo({ file: base, size: bytes.length, enabled: true, positions: projExtra.promo && projExtra.promo.positions });
+  saveSoon(); syncPromoUI(); toast('Clip stored. It will be added at the start, middle and end of rendered videos.');
+}
+function setPromo(a) {
+  const p = projExtra.promo; if (!p) throw new Error('No like-and-subscribe clip is stored yet. The person adds it in the Scenes tab (Like & subscribe clip).');
+  if (a.enabled != null) p.enabled = !!a.enabled;
+  if (a.positions) for (const k of ['start', 'middle', 'end']) if (a.positions[k] != null) p.positions[k] = !!a.positions[k];
+  saveSoon(); syncPromoUI(); return { promo: promoOut() };
+}
+async function packPromo(files, notes) {
+  const p = projExtra.promo; if (!p || !p.enabled) return null;
+  if (!['start', 'middle', 'end'].some((k) => p.positions[k])) return null;
+  const r = await fetch('/project/promo/' + encodeURIComponent(p.file)); if (!r.ok) { notes.push('The like-and-subscribe clip could not be read, so it was left out.'); return null; }
+  files['promo/' + p.file] = [new Uint8Array(await r.arrayBuffer()), { level: 0 }];
+  return { file: 'promo/' + p.file, positions: { ...p.positions } };
+}
+
 const commands = {
+  set_parent: (a) => setParent(a),
+  get_parents: (a) => getParents(a),
+  get_visemes: (a) => getVisemes(a),
+  lip_sync: (a) => lipSync(a),
+  clear_lipsync: (a) => clearLipSync(a),
+  add_dialogue: (a) => addDialogue(a),
+  add_subtitles: (a) => addSubtitles(a),
+  set_subtitle_style: (a) => setSubtitleStyle(a),
+  list_subtitles: () => ({ ...subtitleOut(), srt_file: subtitlesFile().name }),
+  clear_subtitles: (a) => clearSubtitles(a),
+  get_promo: () => ({ promo: promoOut(), note: promoOut() ? 'Inserted at the enabled positions of every rendered video.' : 'No clip stored. The person adds it in the Scenes tab.' }),
+  set_promo: (a) => setPromo(a),
   set_physics: (a) => setPhysics(a),
   set_physics_world: (a) => setPhysicsWorld(a),
   simulate_physics: (a) => simulatePhysics(a),

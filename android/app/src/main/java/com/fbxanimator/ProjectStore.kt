@@ -70,13 +70,17 @@ class ProjectStore {
 
     /** Audio pack files (audio/<name>) can be written as raw bytes. Returns "ok" or an error message. */
     fun writeBinary(rel: String, bytes: ByteArray): String {
-        if (!Regex("^audio/[^/\\\\]+$").matches(rel)) return "Refused: only audio/<file> can be written."
+        if (!Regex("^(audio|promo)/[^/\\\\]+$").matches(rel)) return "Refused: only audio/<file> and promo/<file> can be written."
         val f = resolve(rel) ?: return "Refused: path is outside the project."
         return try { f.parentFile?.mkdirs(); f.writeBytes(bytes); "ok" } catch (e: Exception) { e.message ?: "write failed" }
     }
 
     /** Only the app's own animation files (any .json under animations, except project.json) can be deleted. */
     fun delete(rel: String): Boolean {
+        if (Regex("^promo/[^/\\\\]+$").matches(rel)) { // the like-and-subscribe clip
+            val pf = resolve(rel) ?: return false
+            return pf.isFile && pf.delete()
+        }
         if (!rel.startsWith("animations/") || !rel.endsWith(".json") || rel == "animations/project.json") return false
         val f = resolve(rel) ?: return false
         val ok = f.isFile && f.delete()

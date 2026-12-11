@@ -131,6 +131,7 @@ ipcMain.on('project:write', (e, rel, text) => {
 });
 ipcMain.on('project:delete', (e, rel) => {
   try {
+    if (/^promo\/[^/\\]+$/.test(rel)) { const pf = within(projectRoot, rel); e.returnValue = !!pf && fs.statSync(pf).isFile() && (fs.unlinkSync(pf), true); return; }
     if (!/^animations\/.+\.json$/.test(rel) || rel === 'animations/project.json') { e.returnValue = false; return; }
     const f = within(projectRoot, rel);
     const ok = !!f && fs.statSync(f).isFile() && (fs.unlinkSync(f), true);
@@ -143,7 +144,7 @@ ipcMain.on('project:delete', (e, rel) => {
 });
 ipcMain.on('project:writebin', (e, rel, base64) => {
   try {
-    if (!/^audio\/[^/\\]+$/.test(rel)) throw new Error('Refused: only audio/<file> can be written.');
+    if (!/^(audio|promo)\/[^/\\]+$/.test(rel)) throw new Error('Refused: only audio/<file> and promo/<file> can be written.');
     const f = within(projectRoot, rel); if (!f) throw new Error('Refused: path is outside the project.');
     fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, Buffer.from(base64, 'base64'));
     e.returnValue = 'ok';

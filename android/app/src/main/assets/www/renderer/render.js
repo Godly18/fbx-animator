@@ -6,12 +6,25 @@ import * as THREE from 'three';
 import { cameraPoseAt, clipTime } from '../camtrack.js';
 import { setupLighting, applyLighting, makeResolver, poseCamera, prepareShadows, fitLens, clipToThree, liveBox } from '../engine.js';
 import { parseFbxBytes, assignNames, buildArmature } from '../scenebuild.js';
+import { applyLinks } from '../parenting.js';
+import { activeCue, drawCue, normalizeCues } from '../subtitles.js';
 
 window.__ready = false;
 const enc = (p) => '/' + p.split('/').map(encodeURIComponent).join('/');
 const getJson = async (p) => { const r = await fetch(enc(p)); if (!r.ok) throw new Error(`Cannot load ${p} (${r.status})`); return r.json(); };
 
-let M, renderer, cam; const built = new Map();
+let M, renderer, cam, subCues = [], subStyle = null, overlay = null; const built = new Map();
+
+// Burn the subtitle for global frame g into the frame. Frames without a subtitle are returned untouched (no extra work).
+function withSubtitle(g) {
+  const cue = subCues.length ? activeCue(subCues, (g + 0.5) / M.settings.fps) : null;
+  const src = renderer.domElement;
+  if (!cue) return src.toDataURL('image/png');
+  if (!overlay) { overlay = document.createElement('canvas'); overlay.width = src.width; overlay.height = src.height; }
+  const ctx = overlay.getContext('2d');
+  ctx.drawImage(src, 0, 0); drawCue(ctx, cue, subStyle, overlay.width, overlay.height);
+  return overlay.toDataURL('image/png');
+}
 
 async function buildScene(meta) {
   const sj = await getJson(meta.path);
@@ -39,7 +52,9 @@ async function buildScene(meta) {
   const mixer = new THREE.AnimationMixer(root);
   if (clipData && Object.keys(clipData.tracks || {}).length) mixer.clipAction(clipToThree(clipData)).play();
   const resolve = makeResolver(root, (n) => root.getObjectByName(n));
-  const S = { meta, sj, scene, root, mixer, clipData, resolve, lights, bounds: new THREE.Box3(), warnings };
+  const nodeCache = new Map();
+  const getNode = (n) => { if (!nodeCache.has(n)) nodeCache.set(n, root.getObjectByName(n) || null); return nodeCache.get(n); };
+  const S = { meta, sj, scene, root, mixer, clipData, resolve, lights, bounds: new THREE.Box3(), warnings, links: Array.isArray(sj.links) ? sj.links : [], getNode };
   // shadow / lens bounds: everything visible, sampled across the scene
   const n = 12;
   for (let i = 0; i <= n; i++) { poseScene(S, (meta.duration * i) / n); for (const c of root.children) if (c.visible) S.bounds.union(liveBox(root, c)); }
@@ -48,9 +63,11 @@ async function buildScene(meta) {
   return S;
 }
 function poseScene(S, t) {
-  const c = S.clipData;
-  if (c && c.duration > 0) S.mixer.setTime(Math.min(clipTime(t, c), c.duration - 1e-4)); else S.mixer.setTime(0);
+  const c = S.clipData; let ct = 0;
+  if (c && c.duration > 0) { ct = Math.min(clipTime(t, c), c.duration - 1e-4); S.mixer.setTime(ct); } else S.mixer.setTime(0);
   S.root.updateMatrixWorld(true);
+  // parent links (a gun held by a hand ...) are solved after the animation, in clip time like the app does
+  if (S.links.length) { applyLinks(S.links, S.getNode, ct); S.root.updateMatrixWorld(true); }
 }
 const sceneAt = (g) => { let s = M.scenes[0]; for (const x of M.scenes) if (g >= x.start_frame) s = x; return s; };
 
@@ -59,6 +76,7 @@ const sceneAt = (g) => { let s = M.scenes[0]; for (const x of M.scenes) if (g >=
     M = await getJson('manifest.json');
     if (M.format !== 'fbx-animator-render/2') throw new Error('Unknown render package format: ' + M.format);
     const S0 = M.settings;
+    if (M.subtitles) { subCues = normalizeCues(M.subtitles.cues); subStyle = M.subtitles.style || null; }
     renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     renderer.setPixelRatio(1); renderer.setSize(S0.width, S0.height, false);
     document.body.appendChild(renderer.domElement);
@@ -80,7 +98,7 @@ const sceneAt = (g) => { let s = M.scenes[0]; for (const x of M.scenes) if (g >=
       const pose = cameraPoseAt(S.sj.camera, t, S.resolve); if (!pose) throw new Error(`Scene ${meta.id} has no camera keys.`);
       poseCamera(cam, pose); fitLens(cam, S.bounds);
       renderer.render(S.scene, cam);
-      return renderer.domElement.toDataURL('image/png').slice('data:image/png;base64,'.length);
+      return withSubtitle(g).slice('data:image/png;base64,'.length);
     };
     window.__ready = true;
   } catch (err) { window.__error = String((err && err.stack) || err); }

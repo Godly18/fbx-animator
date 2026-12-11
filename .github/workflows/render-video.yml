@@ -2,6 +2,7 @@ name: Render video
 
 # Dispatched by the FBX Animator app. The render package is an asset (render_package.zip) of a DRAFT release.
 # plan -> N parallel chunk renders -> join (concat, audio mix, upload to R2 + attach to the draft release).
+# No Actions artifacts are used: the chunks are handed to the join job as temporary Release assets.
 on:
   workflow_dispatch:
     inputs:
@@ -23,7 +24,7 @@ on:
 run-name: Render ${{ inputs.job }}
 
 permissions:
-  contents: write   # attach the finished mp4 to the draft release
+  contents: write   # attach the finished mp4 and the temporary parts to a release
   actions: read
 
 concurrency:
@@ -56,6 +57,8 @@ jobs:
       total_frames: ${{ steps.plan.outputs.total_frames }}
       fps: ${{ steps.plan.outputs.fps }}
       chunks: ${{ steps.plan.outputs.chunks }}
+      parts_release: ${{ steps.parts.outputs.release }}
+      parts_temporary: ${{ steps.parts.outputs.temporary }}
     steps:
       - name: Validate job id
         run: |
@@ -72,25 +75,21 @@ jobs:
             case "$PACKAGE_URL" in https://*) ;; *) echo "::error::package_url must be https"; exit 1;; esac
             echo "::add-mask::$PACKAGE_URL"
             curl -fsSL --retry 4 --retry-delay 3 -o render_package.zip "$PACKAGE_URL"
-            ls -l render_package.zip
-            mkdir pkg
-            unzip -q render_package.zip -d pkg
-            test -f pkg/manifest.json
-            test -f "$RENDERER_DIR/plan.mjs"
-            exit 0
+          else
+            # Draft releases are not reachable by tag, so list the assets by release id.
+            AID=$(gh api --paginate "repos/$REPO/releases/$RELEASE_ID/assets" --jq '.[] | select(.name=="render_package.zip") | .id' | head -n1)
+            if [ -z "$AID" ]; then echo "::error::Release $RELEASE_ID has no asset named render_package.zip"; exit 1; fi
+            # The asset API URL with octet-stream works for drafts; curl drops the token on the redirect to storage.
+            curl -fsSL --retry 4 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              -o render_package.zip "https://api.github.com/repos/$REPO/releases/assets/$AID"
           fi
-          # Draft releases are not reachable by tag, so list the assets by release id.
-          AID=$(gh api --paginate "repos/$REPO/releases/$RELEASE_ID/assets" --jq '.[] | select(.name=="render_package.zip") | .id' | head -n1)
-          if [ -z "$AID" ]; then echo "::error::Release $RELEASE_ID has no asset named render_package.zip"; exit 1; fi
-          # The asset API URL with octet-stream works for drafts; curl drops the token on the redirect to storage.
-          curl -fsSL --retry 4 --retry-delay 3 \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
-            -o render_package.zip "https://api.github.com/repos/$REPO/releases/assets/$AID"
           ls -l render_package.zip
-          mkdir pkg
+          mkdir -p pkg
           unzip -q render_package.zip -d pkg
+          rm -f render_package.zip
           test -f pkg/manifest.json
-          test -f "$RENDERER_DIR/plan.mjs"
+          test -f pkg/engine/renderer/plan.mjs
 
       - uses: actions/setup-node@v4
         with:
@@ -112,13 +111,25 @@ jobs:
             --total-frames "${{ steps.plan.outputs.total_frames }}" --chunks-total "${{ steps.plan.outputs.chunks }}" --chunks-done 0 \
             --run-url "$RUN_URL" || true
 
-      - name: Upload package for the chunk jobs
-        uses: actions/upload-artifact@v4
-        with:
-          name: pkg
-          path: pkg
-          compression-level: 0
-          retention-days: 1
+      # Parts travel between jobs as assets of a release (not Actions artifacts, which use storage quota).
+      # With a draft release id they go onto that draft; otherwise a temporary draft release is created
+      # and deleted again by the join job.
+      - name: Choose the release that carries the parts
+        id: parts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_ID" != "0" ]; then
+            echo "release=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+            echo "temporary=false" >> "$GITHUB_OUTPUT"
+          else
+            id=$(gh api -X POST "repos/$REPO/releases" -f tag_name="render-$JOB_ID" -f name="render $JOB_ID (temporary)" \
+                   -F draft=true -f body="Temporary render parts. Deleted when the render finishes." --jq .id)
+            echo "release=$id" >> "$GITHUB_OUTPUT"
+            echo "temporary=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Status - failed
         if: failure() && env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != '' && hashFiles('pkg/engine/renderer/status.mjs') != ''
@@ -134,11 +145,31 @@ jobs:
       max-parallel: 20
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - name: Download package
-        uses: actions/download-artifact@v4
-        with:
-          name: pkg
-          path: pkg
+      - name: Download render_package.zip (bucket link or draft release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PACKAGE_URL" ]; then
+            case "$PACKAGE_URL" in https://*) ;; *) echo "::error::package_url must be https"; exit 1;; esac
+            echo "::add-mask::$PACKAGE_URL"
+            curl -fsSL --retry 4 --retry-delay 3 -o render_package.zip "$PACKAGE_URL"
+          else
+            # Draft releases are not reachable by tag, so list the assets by release id.
+            AID=$(gh api --paginate "repos/$REPO/releases/$RELEASE_ID/assets" --jq '.[] | select(.name=="render_package.zip") | .id' | head -n1)
+            if [ -z "$AID" ]; then echo "::error::Release $RELEASE_ID has no asset named render_package.zip"; exit 1; fi
+            # The asset API URL with octet-stream works for drafts; curl drops the token on the redirect to storage.
+            curl -fsSL --retry 4 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              -o render_package.zip "https://api.github.com/repos/$REPO/releases/assets/$AID"
+          fi
+          ls -l render_package.zip
+          mkdir -p pkg
+          unzip -q render_package.zip -d pkg
+          rm -f render_package.zip
+          test -f pkg/manifest.json
+          test -f pkg/engine/renderer/plan.mjs
 
       - uses: actions/setup-node@v4
         with:
@@ -177,13 +208,23 @@ jobs:
             --out "parts/part-$K.mp4" --gl software --progress-file "parts/progress-$K.json" "${ARGS[@]}"
           echo "RENDER_SECONDS=$SECONDS" >> "$GITHUB_ENV"
 
-      - name: Upload part
-        uses: actions/upload-artifact@v4
-        with:
-          name: part-${{ matrix.chunk }}
-          path: parts/part-${{ matrix.chunk }}.mp4
-          compression-level: 0
-          retention-days: 1
+      - name: Upload part as a release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REL: ${{ needs.plan.outputs.parts_release }}
+          K: ${{ matrix.chunk }}
+        run: |
+          set -euo pipefail
+          name="part_${JOB_ID}_${K}.mp4"
+          for id in $(gh api --paginate "repos/$REPO/releases/$REL/assets" --jq ".[] | select(.name==\"$name\") | .id"); do
+            gh api -X DELETE "repos/$REPO/releases/assets/$id"
+          done
+          curl -fsS --retry 3 --retry-delay 5 -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: video/mp4" \
+            --data-binary "@parts/part-$K.mp4" \
+            "https://uploads.github.com/repos/$REPO/releases/$REL/assets?name=$name" > /dev/null
+          echo "Uploaded $name"
 
       - name: Chunk marker
         if: env.R2_BUCKET != '' && env.R2_ACCESS_KEY_ID != ''
@@ -209,10 +250,50 @@ jobs:
             exit 1
           fi
 
-      - name: Download package and parts
-        uses: actions/download-artifact@v4
-        with:
-          path: art
+      - name: Download render_package.zip (bucket link or draft release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PACKAGE_URL" ]; then
+            case "$PACKAGE_URL" in https://*) ;; *) echo "::error::package_url must be https"; exit 1;; esac
+            echo "::add-mask::$PACKAGE_URL"
+            curl -fsSL --retry 4 --retry-delay 3 -o render_package.zip "$PACKAGE_URL"
+          else
+            # Draft releases are not reachable by tag, so list the assets by release id.
+            AID=$(gh api --paginate "repos/$REPO/releases/$RELEASE_ID/assets" --jq '.[] | select(.name=="render_package.zip") | .id' | head -n1)
+            if [ -z "$AID" ]; then echo "::error::Release $RELEASE_ID has no asset named render_package.zip"; exit 1; fi
+            # The asset API URL with octet-stream works for drafts; curl drops the token on the redirect to storage.
+            curl -fsSL --retry 4 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              -o render_package.zip "https://api.github.com/repos/$REPO/releases/assets/$AID"
+          fi
+          ls -l render_package.zip
+          mkdir -p art/pkg
+          unzip -q render_package.zip -d art/pkg
+          rm -f render_package.zip
+          test -f art/pkg/manifest.json
+          test -f art/pkg/engine/renderer/plan.mjs
+
+      - name: Download the parts from the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REL: ${{ needs.plan.outputs.parts_release }}
+          CHUNKS: ${{ needs.plan.outputs.chunks }}
+        run: |
+          set -euo pipefail
+          for k in $(seq 0 $((CHUNKS - 1))); do
+            name="part_${JOB_ID}_${k}.mp4"
+            AID=$(gh api --paginate "repos/$REPO/releases/$REL/assets" --jq ".[] | select(.name==\"$name\") | .id" | head -n1)
+            if [ -z "$AID" ]; then echo "::error::missing release asset $name"; exit 1; fi
+            mkdir -p "art/part-$k"
+            curl -fsSL --retry 4 --retry-delay 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              -o "art/part-$k/part-$k.mp4" "https://api.github.com/repos/$REPO/releases/assets/$AID"
+          done
+          ls -l art/part-*/
 
       - uses: actions/setup-node@v4
         with:
@@ -281,3 +362,21 @@ jobs:
         run: |
           node art/pkg/engine/renderer/status.mjs --job "$JOB_ID" --backend github --phase failed \
             --message "Render failed (chunk jobs: $RENDER_RESULT). See the workflow run." --run-url "$RUN_URL" || true
+
+      # Remove the temporary part assets (or the whole temporary draft release) whatever the outcome.
+      - name: Clean up temporary parts
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REL: ${{ needs.plan.outputs.parts_release }}
+          TEMPORARY: ${{ needs.plan.outputs.parts_temporary }}
+        run: |
+          [ -n "$REL" ] || exit 0
+          if [ "$TEMPORARY" = "true" ]; then
+            gh api -X DELETE "repos/$REPO/releases/$REL" || true
+          else
+            for id in $(gh api --paginate "repos/$REPO/releases/$REL/assets" --jq ".[] | select(.name | startswith(\"part_${JOB_ID}_\")) | .id"); do
+              gh api -X DELETE "repos/$REPO/releases/assets/$id" || true
+            done
+          fi

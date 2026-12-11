@@ -39,6 +39,15 @@ The relay pushes a script kernel (`<KAGGLE_USERNAME>/fbx-animator-render`, inter
 - Kaggle's log is the place to look when something fails; the final status (`done` / `failed` + reason) is also
   written to `status/<job>.json`.
 
+## Where the files go (no Actions artifacts)
+The workflows do not use Actions artifacts, so they never touch your Actions storage quota:
+- `build-android.yml` publishes the APKs and the Windows exe as **Release assets**. A push to `main` or a manual run replaces the pre-release `latest-build`; publishing a Release attaches the files to that Release.
+- `render-video.yml` re-downloads the render package in every job and passes the chunks to the join job as temporary Release assets (`part_<job>_<n>.mp4`) of the draft release (or of a temporary draft release when the package came from a bucket link). They are deleted when the join job ends; the finished `video_<job>.mp4` stays on the draft release.
+The workflow token needs `contents: write` (already set in the files).
+
+## Subtitles and the like & subscribe clip
+Both live in the package, so no workflow change is needed. `manifest.subtitles` (cues on the whole video's timeline and the style) is burned into the frames by `render.js` inside every chunk. `manifest.promo` names `promo/<clip>`; `mux.mjs` joins the chunks and the audio first, then `promo.mjs` inserts the clip at the start, the middle and the end (one re-encode; without a promo the video is still copied).
+
 ## Troubleshooting
 - Workflow not found: the file must exist on the repository's default branch.
 - "Release has no asset named render_package.zip": the upload to the draft release did not finish.

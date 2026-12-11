@@ -3,11 +3,13 @@
 // Video is copied (concat demuxer, no re-encode). Audio: per cue trim/loop, fades, volume, delay to its global
 // start, all padded to the full length, summed WITHOUT amix's 1/N attenuation, limited, then AAC 192k stereo 48 kHz,
 // trimmed to exactly total_frames/fps. No usable cues => video only.
+// If manifest.promo names a clip, it is inserted at the start / middle / end afterwards (that one step re-encodes; see promo.mjs).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { applyPromo } from './promo.mjs';
 
 const run = (cmd, args, o = {}) => spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28, ...o });
 
@@ -98,9 +100,18 @@ function main() {
     const cues = resolveCues(manifest, pkgDir, total);
     console.log(`mux: ${parts.length} part(s), ${frames} frames @ ${fps} fps = ${total.toFixed(3)} s, ${cues.length} audio cue(s)`);
     fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
-    const args = buildArgs({ listFile, cues, total, out: path.resolve(out), hasNormalize: cues.length > 1 && amixHasNormalize() });
+    const promoFile = manifest.promo && manifest.promo.file ? path.resolve(pkgDir, manifest.promo.file) : null;
+    const usePromo = !!promoFile && fs.existsSync(promoFile);
+    if (manifest.promo && manifest.promo.file && !usePromo) console.warn(`mux: warning: promo clip ${manifest.promo.file} not found in the package, skipped`);
+    const finalOut = path.resolve(out);
+    const stage = usePromo ? path.join(tmp, 'main.mp4') : finalOut;
+    const args = buildArgs({ listFile, cues, total, out: stage, hasNormalize: cues.length > 1 && amixHasNormalize() });
     const r = run('ffmpeg', args);
     if (r.status !== 0) throw new Error('ffmpeg failed: ' + (r.stderr || r.error?.message || 'exit ' + r.status).slice(-2000));
+    if (usePromo) {
+      const segs = applyPromo({ main: stage, clip: promoFile, out: finalOut, manifest, total });
+      console.log(`mux: promo clip inserted (${segs.filter((x) => x.kind === 'clip').length}x: ${segs.map((x) => x.kind === 'clip' ? 'clip' : `main ${x.from.toFixed(2)}-${x.to.toFixed(2)}`).join(', ')})`);
+    }
     console.log(`mux: wrote ${out} (${(fs.statSync(out).size / 1048576).toFixed(2)} MB)`);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }

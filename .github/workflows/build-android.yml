@@ -7,7 +7,10 @@ on:
     types: [published]
   workflow_dispatch:
 
-# Least privilege by default; the release-upload job raises it for itself only.
+# Finished builds are published as GitHub Release assets (no Actions artifacts, which use storage quota).
+# Download them from the repository's Releases page:
+#   - a push to main / manual run -> the rolling pre-release tagged "latest-build" (replaced on every run)
+#   - publishing a Release        -> the APKs and the Windows exe are attached to that Release
 permissions:
   contents: read
 
@@ -19,9 +22,41 @@ env:
   THREE_VERSION: "0.170.0"
 
 jobs:
+  prepare-release:
+    name: Prepare the Release that receives the builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Pick or create the release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "release" ]; then
+            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TAG=latest-build
+          # Replace the rolling pre-release so the tag points at this commit and old assets are gone.
+          gh release delete "$TAG" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" \
+            --title "Latest build (${GITHUB_SHA::7})" \
+            --notes "Automatic build of commit ${GITHUB_SHA}. Debug and release APKs and the Windows installer/portable exe are attached. This release is replaced on every build."
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build debug and release APKs
+    needs: prepare-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 45
     defaults:
       run:
@@ -154,38 +189,39 @@ jobs:
             echo "> The release APK is **UNSIGNED** (no signing config). Sign it before distributing; Android will not install an unsigned APK as-is." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Upload even if the other build failed, as long as its APK exists.
-      - name: Upload debug APK
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fbx-animator-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: ignore
-          retention-days: 30
-
-      - name: Upload release APK
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fbx-animator-release-apk
-          path: android/app/build/outputs/apk/release/*.apk
-          if-no-files-found: ignore
-          retention-days: 30
-
-      - name: Upload build reports on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-reports
-          path: |
-            android/app/build/reports/
-            android/app/build/outputs/logs/
-          if-no-files-found: ignore
-          retention-days: 7
+      # Publish whatever APKs were built (even if the other build failed).
+      - name: Publish APKs to the Release
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          ROLLING: ${{ github.event_name != 'release' }}
+        run: |
+          set -euo pipefail
+          files=()
+          if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
+            cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/fbx-animator-${TAG}-debug.apk"
+            files+=("$RUNNER_TEMP/fbx-animator-${TAG}-debug.apk")
+          fi
+          apk="$(ls app/build/outputs/apk/release/*.apk 2>/dev/null | head -n 1 || true)"
+          if [ -n "$apk" ]; then
+            case "$apk" in
+              *unsigned*) out="$RUNNER_TEMP/fbx-animator-${TAG}-release-unsigned.apk" ;;
+              *)          out="$RUNNER_TEMP/fbx-animator-${TAG}-release.apk" ;;
+            esac
+            cp "$apk" "$out"
+            files+=("$out")
+          fi
+          if [ "${#files[@]}" -eq 0 ]; then echo "::warning::No APK was built, nothing to publish."; exit 0; fi
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published to the **${TAG}** release: $(printf '%s ' "${files[@]##*/}")" >> "$GITHUB_STEP_SUMMARY"
 
   build-windows:
     name: Build Windows app (installer + portable)
+    needs: prepare-release
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -248,49 +284,16 @@ jobs:
           npx electron-builder --win --x64 --publish never -c.extraMetadata.version="$V"
           ls -la dist
 
-      - name: Upload Windows app
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fbx-animator-windows
-          path: |
-            desktop/dist/FBX-Animator-Setup-*.exe
-            desktop/dist/FBX-Animator-Portable-*.exe
-          if-no-files-found: ignore
-          retention-days: 30
-
-  attach-to-release:
-    name: Attach release APK and Windows app to GitHub Release
-    # Runs only when a Release is published AND both build jobs succeeded.
-    if: github.event_name == 'release'
-    needs: [build, build-windows]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download release APK artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: fbx-animator-release-apk
-          path: dist
-
-      - name: Download Windows app artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: fbx-animator-windows
-          path: dist-win
-
-      - name: Name the file and upload to the Release
+      - name: Publish Windows app to the Release
+        if: ${{ !cancelled() }}
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           set -euo pipefail
-          apk="$(ls dist/*.apk | head -n 1)"
-          case "$apk" in
-            *unsigned*) out="dist/fbx-animator-${TAG}-release-unsigned.apk" ;;
-            *)          out="dist/fbx-animator-${TAG}-release.apk" ;;
-          esac
-          mv "$apk" "$out"
-          gh release upload "$TAG" "$out" --clobber --repo "$GITHUB_REPOSITORY"
-          gh release upload "$TAG" dist-win/*.exe --clobber --repo "$GITHUB_REPOSITORY"
+          shopt -s nullglob
+          files=(desktop/dist/FBX-Animator-Setup-*.exe desktop/dist/FBX-Animator-Portable-*.exe)
+          if [ "${#files[@]}" -eq 0 ]; then echo "::warning::No Windows exe was built, nothing to publish."; exit 0; fi
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Published to the **${TAG}** release: ${files[*]##*/}" >> "$GITHUB_STEP_SUMMARY"
