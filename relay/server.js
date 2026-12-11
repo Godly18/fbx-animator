@@ -49,7 +49,7 @@ function pingPhone(timeoutMs = 2000) {
   });
 }
 
-function call(cmd, args = {}, timeoutMs = 60000) {
+function call(cmd, args = {}, timeoutMs = 120000) {
   return new Promise((resolve, reject) => {
     if (!phone || phone.readyState !== 1) return reject(new Error('The Android app is not connected. Open the Link tab in the app and tap Connect.'));
     const id = nextId++;
@@ -69,7 +69,7 @@ function buildServer() {
   const text = (r) => ({ content: [{ type: 'text', text: JSON.stringify(r) }] });
   const fail = (e) => ({ isError: true, content: [{ type: 'text', text: e.message }] });
   const tool = (name, desc, shape, cmd) => server.tool(name, desc, shape, async (args) => {
-    try { return text(await call(cmd || name, args, SLOW.has(name) ? 240000 : 60000)); } catch (e) { return fail(e); }
+    try { return text(await call(cmd || name, args, SLOW.has(name) ? 300000 : 120000)); } catch (e) { return fail(e); }
   });
 
   tool('list_library',
@@ -247,7 +247,7 @@ function buildServer() {
       const results = []; let failed = 0; let notice = null;
       for (const [i, c] of commands.entries()) {
         try {
-          const r = await call(c.tool, c.args || {}, SLOW.has(c.tool) ? 240000 : 60000);
+          const r = await call(c.tool, c.args || {}, SLOW.has(c.tool) ? 300000 : 120000);
           if (r && r.action_required) notice = r.action_required;
           results.push(return_results ? { i, tool: c.tool, ok: true, result: r } : { i, tool: c.tool, ok: true });
         } catch (e) {
