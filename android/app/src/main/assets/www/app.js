@@ -10,6 +10,7 @@ import { loadRapier, inflateMesh, autoMargin, simulate } from './physics.js';
 import { normalizeKeys, cameraPoseAt, orbitKeys, renderLength, clipTime } from './camtrack.js';
 import { applyLinks, releaseAll, ownedCount, normalizeLink, addLink, removeLinkFrom, assertNoLoop, spliceKeys, worldToRel, relToWorld, decompose, activeLink, HOLD_EPS } from './parenting.js';
 import { normalizeCues, normalizeStyle, activeCue, drawCue, splitCue, shiftCues, toSRT } from './subtitles.js';
+import { decimateMesh, gather } from './decimate.js';
 import { resolveChannels, buildLipSync, envelopeFromSamples, voicedRange, VISEMES } from './lipsync.js';
 import { RENDER_DEFAULTS, cleanSettings, setupLighting, applyLighting, liveBox as liveBoxIn, makeResolver, applyTrack, fitLens, clipToThree } from './engine.js';
 
@@ -41,8 +42,15 @@ function engineArgs(a, name) {
   return b;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// Memory profile: phones with about 2 GB of RAM get a lighter renderer (no antialiasing, 1x pixels, 30 fps, smaller textures, lazy colliders).
-const MEM = (() => { const dm = Number(navigator.deviceMemory) || 4; const low = dm <= 3; return { low, maxTex: low ? 1024 : 2048, pr: low ? 1 : Math.min(window.devicePixelRatio || 1, 2), minFrameMs: low ? 33 : 0, saveMs: low ? 2500 : 1200, gap: low ? 40 : 0 }; })();
+// Memory profile. Light mode is for phones with 1-3 GB of RAM (switched on by itself, or with the "Light mode" box in the Scenes tab):
+// textures are shrunk to 512 px, meshes over 40k triangles are simplified, morph normals are dropped, colliders are built only when needed,
+// and the 3D view is drawn only when something changes. It only affects the editor: final renders use the original FBX files at full quality.
+const MEM = (() => {
+  let pref = null; try { pref = localStorage.getItem('lightMode'); } catch { /* storage blocked */ }
+  const dm = Number(navigator.deviceMemory) || 4; const light = pref === 'on' ? true : pref === 'off' ? false : dm <= 3;
+  return { low: light, light, pref, maxTex: light ? 512 : 2048, maxTris: light ? 40000 : Infinity, pr: light ? 1 : Math.min(window.devicePixelRatio || 1, 2), minFrameMs: light ? 40 : 0, saveMs: light ? 2500 : 1200, gap: light ? 60 : 0 };
+})();
+let drawUntil = 0, lastDraw = 0; const kick = (ms = 800) => { drawUntil = Math.max(drawUntil, performance.now() + ms); }; // light mode: ask for a few redraws
 let busyCmds = 0, assetLoads = 0; // commands from Claude / FBX loads in progress: autosave waits for them
 
 let toastTimer;
@@ -183,6 +191,27 @@ async function textureMap(e) {
   }
   return map;
 }
+/** Light mode: simplify heavy meshes and drop what only costs memory. Skinning and blend shapes keep working (see decimate.js). */
+function lightenObject(obj) {
+  const done = []; 
+  obj.traverse((m) => {
+    if (!m.isMesh || !m.geometry) return;
+    const g = m.geometry; const pos = g.attributes.position; if (!pos || pos.isInterleavedBufferAttribute) return;
+    if (g.morphAttributes && g.morphAttributes.normal) delete g.morphAttributes.normal; // only used for shading of blend shapes
+    const tris = (g.index ? g.index.count : pos.count) / 3; if (tris <= MEM.maxTris) return;
+    try {
+      const uv = g.attributes.uv && !g.attributes.uv.isInterleavedBufferAttribute ? g.attributes.uv.array : null;
+      const r = decimateMesh({ position: pos.array, uv: uv && g.attributes.uv.itemSize === 2 ? uv : null, index: g.index ? g.index.array : null, groups: g.groups, targetVerts: Math.round(MEM.maxTris / 2) });
+      if (!r) return;
+      for (const [k, a] of Object.entries(g.attributes)) { if (a.isInterleavedBufferAttribute) throw new Error('interleaved ' + k); }
+      for (const [k, a] of Object.entries(g.attributes)) g.setAttribute(k, new THREE.BufferAttribute(gather(a.array, a.itemSize, r.vertexSource), a.itemSize, a.normalized));
+      for (const [k, list] of Object.entries(g.morphAttributes || {})) g.morphAttributes[k] = list.map((a) => new THREE.BufferAttribute(gather(a.array, a.itemSize, r.vertexSource), a.itemSize, a.normalized));
+      g.setIndex(new THREE.BufferAttribute(r.index, 1)); g.clearGroups(); if (r.groups.length > 1 || (g.groups && g.groups.length)) r.groups.forEach((x) => g.addGroup(x.start, x.count, x.materialIndex));
+      g.computeBoundingBox(); g.computeBoundingSphere(); done.push(`${m.name || 'mesh'} ${Math.round(tris / 1000)}k→${Math.round(r.triangles / 1000)}k`);
+    } catch (err) { log('light mode: kept ' + (m.name || 'mesh') + ' as is (' + err.message + ')'); }
+  });
+  if (done.length) log('light mode simplified: ' + done.join(', '));
+}
 /** Big textures are the main RAM cost of an FBX (a 4096x4096 map is 64 MB). Shrink them to the profile's limit before they reach the GPU. */
 function shrinkTextures(obj) {
   const seen = new Set();
@@ -201,7 +230,7 @@ function shrinkTextures(obj) {
 }
 async function parseFbx(e) {
   const src = source === 'folder' ? '/project/' + e.path.split('/').map(encodeURIComponent).join('/') : await extract(e.path);
-  const o = await parseFbxBytes(src, e.path.split('/').pop(), await textureMap(e)); shrinkTextures(o); return o;
+  const o = await parseFbxBytes(src, e.path.split('/').pop(), await textureMap(e)); shrinkTextures(o); if (MEM.light) lightenObject(o); return o;
 }
 
 function convertClip(ac, mapName) {
@@ -230,7 +259,7 @@ function importEmbedded(obj, map) {
 let assetChain = Promise.resolve();
 function addAsset(path, savedNames) {
   assetLoads++;
-  const run = assetChain.then(() => addAssetNow(path, savedNames)).finally(() => { assetLoads--; });
+  const run = assetChain.then(() => addAssetNow(path, savedNames)).finally(() => { assetLoads--; kick(1500); });
   assetChain = run.catch(() => {});
   return run;
 }
@@ -2148,6 +2177,7 @@ function openSocket() {
 }
 let cmdChain = Promise.resolve();
 async function runCommand(m) {
+  kick(1500);
   const sock = ws; const reply = (o) => { try { if (sock && sock.readyState === 1) sock.send(JSON.stringify({ id: m.id, ...o })); } catch { /* link dropped */ } };
   try {
     const fn = commands[m.cmd]; if (!fn) throw new Error('Unknown command ' + m.cmd);
@@ -2158,7 +2188,7 @@ async function runCommand(m) {
     }
     reply({ ok: true, result });
   } catch (err) { log(m.cmd + ' failed: ' + (err && err.message)); reply({ ok: false, error: String((err && err.message) || err) }); }
-  await sleep(MEM.gap); // a short gap so the screen can draw between commands
+  kick(1500); await sleep(MEM.gap); // a short gap so the screen can draw between commands
 }
 $('#connect').addEventListener('click', () => {
   wanted = true; try { localStorage.setItem('link', JSON.stringify({ url: $('#url').value, tok: $('#token').value })); } catch {}
@@ -2171,6 +2201,9 @@ function keepAlive(on) { try { if (window.Android && window.Android.setKeepAlive
 try { const s = JSON.parse(localStorage.getItem('link') || 'null'); if (s) { $('#url').value = s.url || ''; $('#token').value = s.tok || ''; } } catch {}
 
 /* ------------------------------------------------------------------ shell wiring */
+for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'touchstart', 'touchmove', 'keydown', 'input', 'change', 'click']) document.addEventListener(ev, () => kick(), { passive: true, capture: true });
+window.addEventListener('resize', () => kick());
+{ const lm = document.getElementById('lightmode'); if (lm) { lm.checked = MEM.light; lm.addEventListener('change', () => { try { localStorage.setItem('lightMode', lm.checked ? 'on' : 'off'); } catch { /* ignore */ } toast('Light mode ' + (lm.checked ? 'on' : 'off') + '. Close and reopen the app to apply it.'); }); } }
 $('#loadbtn').addEventListener('click', () => $('#zipin').click());
 $('#libq').addEventListener('input', buildLibrary);
 $('#autorig').addEventListener('click', (e) => runBusy(e.currentTarget, async () => {
@@ -2195,7 +2228,9 @@ $('#tabs').addEventListener('click', (e) => {
 buildTree(); buildLibrary(); syncAnimUI();
 let last = performance.now();
 renderer.setAnimationLoop((now) => {
-  if (document.hidden || now - last < MEM.minFrameMs) return; // idle while hidden; 30 fps on low-memory phones
+  if (document.hidden || now - last < MEM.minFrameMs) return; // idle while hidden; 25 fps in light mode
+  if (MEM.light && !playing && now > drawUntil && now - lastDraw < 1000) return; // light mode draws only while something changes (and once a second)
+  lastDraw = now;
   const dt = (now - last) / 1000; last = now;
   if (playing && activeClip) {
     const c = clips[activeClip]; const cv = camView && camKeys.length; const end = cv ? renderDuration() : c.duration; curTime += dt;
