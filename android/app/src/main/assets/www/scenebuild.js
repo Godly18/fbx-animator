@@ -13,6 +13,8 @@ export function loadManager(map) {
   return mgr;
 }
 export async function parseFbxBytes(bytes, fileName, map) {
+  // a string is a URL the page can fetch (a project file): the loader reads it itself, which saves two full copies of the file in memory
+  if (typeof bytes === 'string') return new FBXLoader(loadManager(map)).loadAsync(bytes + '#' + fileName);
   const url = URL.createObjectURL(new Blob([bytes]));
   try { return await new FBXLoader(loadManager(map)).loadAsync(url + '#' + fileName); }
   finally { URL.revokeObjectURL(url); }

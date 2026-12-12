@@ -4,12 +4,13 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { unzipSync, zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 import { suggestJoints } from './rigmath.js';
-import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys } from './clipmath.js';
+import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys, mergeTrack } from './clipmath.js';
 import { parseFbxBytes, buildArmature } from './scenebuild.js';
 import { loadRapier, inflateMesh, autoMargin, simulate } from './physics.js';
 import { normalizeKeys, cameraPoseAt, orbitKeys, renderLength, clipTime } from './camtrack.js';
 import { applyLinks, releaseAll, ownedCount, normalizeLink, addLink, removeLinkFrom, assertNoLoop, spliceKeys, worldToRel, relToWorld, decompose, activeLink, HOLD_EPS } from './parenting.js';
 import { normalizeCues, normalizeStyle, activeCue, drawCue, splitCue, shiftCues, toSRT } from './subtitles.js';
+import { decimateMesh, gather } from './decimate.js';
 import { resolveChannels, buildLipSync, envelopeFromSamples, voicedRange, VISEMES } from './lipsync.js';
 import { RENDER_DEFAULTS, cleanSettings, setupLighting, applyLighting, liveBox as liveBoxIn, makeResolver, applyTrack, fitLens, clipToThree } from './engine.js';
 
@@ -41,6 +42,16 @@ function engineArgs(a, name) {
   return b;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Memory profile. Light mode is for phones with 1-3 GB of RAM (switched on by itself, or with the "Light mode" box in the Scenes tab):
+// textures are shrunk to 512 px, meshes over 40k triangles are simplified, morph normals are dropped, colliders are built only when needed,
+// and the 3D view is drawn only when something changes. It only affects the editor: final renders use the original FBX files at full quality.
+const MEM = (() => {
+  let pref = null; try { pref = localStorage.getItem('lightMode'); } catch { /* storage blocked */ }
+  const dm = Number(navigator.deviceMemory) || 4; const light = pref === 'on' ? true : pref === 'off' ? false : dm <= 3;
+  return { low: light, light, pref, maxTex: light ? 512 : 2048, maxTris: light ? 40000 : Infinity, pr: light ? 1 : Math.min(window.devicePixelRatio || 1, 2), minFrameMs: light ? 40 : 0, saveMs: light ? 2500 : 1200, gap: light ? 60 : 0 };
+})();
+let drawUntil = 0, lastDraw = 0; const kick = (ms = 800) => { drawUntil = Math.max(drawUntil, performance.now() + ms); }; // light mode: ask for a few redraws
+let busyCmds = 0, assetLoads = 0; // commands from Claude / FBX loads in progress: autosave waits for them
 
 let toastTimer;
 function toast(msg) {
@@ -53,8 +64,8 @@ window.addEventListener('unhandledrejection', (e) => toast('Error: ' + (e.reason
 
 /* ------------------------------------------------------------------ 3D scene */
 const canvas = $('#c'), view = $('#view');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !MEM.low, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(MEM.pr);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x15171b);
 const lights = setupLighting(scene); // the same light rig the GitHub render uses
@@ -97,7 +108,7 @@ const helpers = [];         // skeleton line helpers
 let selected = null;
 const shells = new Map(); // object name -> {mesh}: the transparent collider shells (physics)
 const colData = new Map(); // object name -> inflated shape data used by the simulation
-let showCol = true;
+let showCol = !MEM.low; { const sc = document.getElementById('showcol'); if (sc) sc.checked = showCol; } // colliders are drawn by default, except on low-memory phones
 
 function uniq(base) { let k = base, i = 2; while (used.has(k)) k = `${base}_${i++}`; used.add(k); return k; }
 function register(obj, saved) { // saved = node names from a scene recipe (same traversal order): reuse them so saved tracks still bind
@@ -175,12 +186,52 @@ const extract = async (path) => {
 async function textureMap(e) {
   const map = {};
   for (const t of texFiles.filter((x) => x.cat === e.cat)) {
-    if (!texCache.has(t.path)) texCache.set(t.path, URL.createObjectURL(new Blob([await extract(t.path)])) + '#' + t.base);
+    if (!texCache.has(t.path)) texCache.set(t.path, source === 'folder' ? '/project/' + t.path.split('/').map(encodeURIComponent).join('/') + '#' + t.base : URL.createObjectURL(new Blob([await extract(t.path)])) + '#' + t.base); // folder files are read straight from disk, not held in memory
     map[t.base.toLowerCase()] = texCache.get(t.path);
   }
   return map;
 }
-async function parseFbx(e) { return parseFbxBytes(await extract(e.path), e.path.split('/').pop(), await textureMap(e)); }
+/** Light mode: simplify heavy meshes and drop what only costs memory. Skinning and blend shapes keep working (see decimate.js). */
+function lightenObject(obj) {
+  const done = []; 
+  obj.traverse((m) => {
+    if (!m.isMesh || !m.geometry) return;
+    const g = m.geometry; const pos = g.attributes.position; if (!pos || pos.isInterleavedBufferAttribute) return;
+    if (g.morphAttributes && g.morphAttributes.normal) delete g.morphAttributes.normal; // only used for shading of blend shapes
+    const tris = (g.index ? g.index.count : pos.count) / 3; if (tris <= MEM.maxTris) return;
+    try {
+      const uv = g.attributes.uv && !g.attributes.uv.isInterleavedBufferAttribute ? g.attributes.uv.array : null;
+      const r = decimateMesh({ position: pos.array, uv: uv && g.attributes.uv.itemSize === 2 ? uv : null, index: g.index ? g.index.array : null, groups: g.groups, targetVerts: Math.round(MEM.maxTris / 2) });
+      if (!r) return;
+      for (const [k, a] of Object.entries(g.attributes)) { if (a.isInterleavedBufferAttribute) throw new Error('interleaved ' + k); }
+      for (const [k, a] of Object.entries(g.attributes)) g.setAttribute(k, new THREE.BufferAttribute(gather(a.array, a.itemSize, r.vertexSource), a.itemSize, a.normalized));
+      for (const [k, list] of Object.entries(g.morphAttributes || {})) g.morphAttributes[k] = list.map((a) => new THREE.BufferAttribute(gather(a.array, a.itemSize, r.vertexSource), a.itemSize, a.normalized));
+      g.setIndex(new THREE.BufferAttribute(r.index, 1)); g.clearGroups(); if (r.groups.length > 1 || (g.groups && g.groups.length)) r.groups.forEach((x) => g.addGroup(x.start, x.count, x.materialIndex));
+      g.computeBoundingBox(); g.computeBoundingSphere(); done.push(`${m.name || 'mesh'} ${Math.round(tris / 1000)}k→${Math.round(r.triangles / 1000)}k`);
+    } catch (err) { log('light mode: kept ' + (m.name || 'mesh') + ' as is (' + err.message + ')'); }
+  });
+  if (done.length) log('light mode simplified: ' + done.join(', '));
+}
+/** Big textures are the main RAM cost of an FBX (a 4096x4096 map is 64 MB). Shrink them to the profile's limit before they reach the GPU. */
+function shrinkTextures(obj) {
+  const seen = new Set();
+  obj.traverse((m) => {
+    if (!m.isMesh) return;
+    for (const mat of [].concat(m.material || [])) for (const k in mat) {
+      const t = mat[k]; if (!t || !t.isTexture || seen.has(t)) continue; seen.add(t);
+      const im = t.image; if (!im || !im.width || !(im instanceof HTMLImageElement || im instanceof HTMLCanvasElement || (typeof ImageBitmap !== 'undefined' && im instanceof ImageBitmap))) continue;
+      const big = Math.max(im.width, im.height); if (big <= MEM.maxTex) continue;
+      try {
+        const k2 = MEM.maxTex / big; const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.width * k2)); c.height = Math.max(1, Math.round(im.height * k2));
+        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); t.image = c; t.needsUpdate = true;
+      } catch { /* keep the original */ }
+    }
+  });
+}
+async function parseFbx(e) {
+  const src = source === 'folder' ? '/project/' + e.path.split('/').map(encodeURIComponent).join('/') : await extract(e.path);
+  const o = await parseFbxBytes(src, e.path.split('/').pop(), await textureMap(e)); shrinkTextures(o); if (MEM.light) lightenObject(o); return o;
+}
 
 function convertClip(ac, mapName) {
   const c = { name: ac.name, duration: ac.duration, fps: 30, loop: true, tracks: {} };
@@ -204,7 +255,15 @@ function importEmbedded(obj, map) {
   return out;
 }
 
-async function addAsset(path, savedNames) {
+// FBX loads run one at a time (two parses at once would double the peak memory), and autosave waits for them.
+let assetChain = Promise.resolve();
+function addAsset(path, savedNames) {
+  assetLoads++;
+  const run = assetChain.then(() => addAssetNow(path, savedNames)).finally(() => { assetLoads--; kick(1500); });
+  assetChain = run.catch(() => {});
+  return run;
+}
+async function addAssetNow(path, savedNames) {
   const e = lib.find((x) => x.path === path); if (!e) throw new Error('Not in the library: ' + path);
   if (e.kind === 'animation') return loadAnimSource(e);
   if (e.node && nodes.has(e.node)) return { name: e.node, already_in_scene: true };
@@ -219,7 +278,7 @@ async function addAsset(path, savedNames) {
   root.add(obj); e.node = obj.name;
   const imported = importEmbedded(obj, map);
   refresh(); if (first) frameAll(); syncAnimUI();
-  try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); }
+  if (!MEM.low) { try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } } // low-memory phones build colliders only when needed
   const morphs = []; obj.traverse((o) => { if (o.morphTargetDictionary && !morphs.length) morphs.push(...Object.keys(o.morphTargetDictionary)); });
   return { name: obj.name, kind: e.kind, rigged: hasRig(obj), embedded_clips: imported, morph_targets: morphs.length };
 }
@@ -257,7 +316,7 @@ async function addMany(entries, report) {
   for (const [i, e] of entries.entries()) {
     if (report) setStatus(`Loading ${i + 1}/${entries.length}: ${e.name}`);
     try { results.push(await addAsset(e.path)); } catch (err) { results.push({ name: e.name, error: err.message }); }
-    await sleep(0);
+    await sleep(MEM.gap); // let the UI and the garbage collector breathe between files
   }
   if (first) frameAll();
   setStatus(`${root.children.length} object${root.children.length === 1 ? '' : 's'} in scene`);
@@ -297,13 +356,33 @@ async function applyClip(a) {
   const conv = convertClip(ac, (n) => std.get(n));
   const name = san(a.as || a.clip);
   const c = clips[name] ?? (clips[name] = { name, duration: 0, fps: 30, loop: true, tracks: {} });
+  // Chaining: start (seconds in the target clip), blend, mode merge|replace, speed, carry_position. Without start/mode/speed it is the old behaviour:
+  // the clip's own times, replacing the animated bones' tracks from t=0.
+  const chained = a.start != null || a.mode != null || a.speed != null || a.blend != null;
+  const notes = [];
+  let start = Number(a.start ?? 0); if (!(start >= 0)) { notes.push(`start ${a.start} is not valid, using 0`); start = 0; }
+  let speed = Number(a.speed ?? 1); if (!(speed > 0)) { notes.push(`speed ${a.speed} is not valid, using 1`); speed = 1; } else if (speed < 0.1 || speed > 4) { speed = Math.min(4, Math.max(0.1, speed)); notes.push(`speed limited to ${speed}`); }
+  let blend = Number(a.blend ?? 0.2); if (!(blend >= 0)) { notes.push(`blend ${a.blend} is not valid, using 0`); blend = 0; }
+  if (blend > start && start > 0) { notes.push(`blend ${blend} is longer than start ${start}, using ${start}`); blend = start; }
+  const mode = a.mode === 'replace' ? 'replace' : a.mode === 'merge' || a.start != null ? 'merge' : 'replace';
+  const end = start + ac.duration / speed;
+  let carried = false;
   for (const [node, tr] of Object.entries(conv.tracks)) {
-    if (node === hipsName) tr.p = tr.p.map(([t, x, y, z]) => [t, tRest[0] + (x - sRest[0]) * ratio, tRest[1] + (y - sRest[1]) * ratio, tRest[2] + (z - sRest[2]) * ratio]);
-    c.tracks[node] = { p: tr.p, q: tr.q, s: [], v: [], m: {} };
+    const isHips = node === hipsName;
+    if (isHips) tr.p = tr.p.map(([t, x, y, z]) => [t, tRest[0] + (x - sRest[0]) * ratio, tRest[1] + (y - sRest[1]) * ratio, tRest[2] + (z - sRest[2]) * ratio]);
+    if (!chained) { c.tracks[node] = { p: tr.p, q: tr.q, s: [], v: [], m: {} }; continue; }
+    const old = c.tracks[node] && mode === 'merge' ? c.tracks[node] : null;
+    const r = rest.get(node) || { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] };
+    if (isHips && a.carry_position && tr.p.length) { // continue from where the hips are, not from the clip's own starting spot (X and Z only; height stays the clip's)
+      const cur = old && old.p.length ? lerpKeys(old.p, start) : r.p; const f = tr.p[0];
+      const dx = cur[0] - f[1], dz = cur[2] - f[3]; tr.p = tr.p.map(([t, x, y, z]) => [t, x + dx, y, z + dz]); carried = true;
+    }
+    const keep = old || { p: [], q: [], s: [], v: [], m: {} };
+    c.tracks[node] = { p: tr.p.length ? mergeTrack(keep.p, tr.p, { start, speed, blend, end, rest: r.p }) : keep.p, q: tr.q.length ? mergeTrack(keep.q, tr.q, { start, speed, blend, end, isQuat: true, rest: r.q }) : keep.q, s: keep.s, v: keep.v, m: keep.m };
   }
-  c.duration = Math.max(c.duration, ac.duration);
+  c.duration = Math.max(c.duration, chained ? end : ac.duration);
   activeClip = name; syncAnimUI(); seek(0, c);
-  return { clip: name, character: rig.object, bones_animated: Object.keys(conv.tracks).length, duration: +c.duration.toFixed(3) };
+  return { clip: name, character: rig.object, ...(chained ? { start: +start.toFixed(3), end: +end.toFixed(3), blend: +blend.toFixed(3), mode, speed, ...(carried ? { carry_position: true } : {}) } : {}), bones_animated: Object.keys(conv.tracks).length, duration: +c.duration.toFixed(3), loop: c.loop, ...(notes.length ? { notes } : {}) };
 }
 function characterOf(o) {
   while (o && o.parent && o.parent !== root) o = o.parent;
@@ -586,7 +665,7 @@ function createArmature(objName, joints, saved) { // saved = {armature, bones:{s
   rigJoints.set(objName, { joints: jw, at: { p: obj.position.toArray(), q: obj.quaternion.toArray(), s: obj.scale.toArray() } });
   rigs.push({ id, object: objName, armature: armature.name, bones: list.map((r) => ({ node: r.bone.name, standard: r.std, parent: r.parent ? byStd.get(r.parent).bone.name : null })) });
   refresh();
-  try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } // the collider now follows the bones
+  if (!MEM.low || colData.has(obj.name)) { try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } } // the collider now follows the bones
   return { armature: armature.name, bones: list.map((r) => r.bone.name), skinned_meshes: res.skinned, weighting: 'automatic, nearest bone segment (up to 4 influences per vertex); face morph targets kept' };
 }
 $('#skel').addEventListener('change', (e) => helpers.forEach((h) => { h.visible = e.target.checked; }));
@@ -879,7 +958,14 @@ function saveProject() {
   if (wrote) { setProjLabel('saved ' + new Date().toLocaleTimeString()); syncScenesUI(); }
 }
 let saveTimer = 0;
-const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { saveProject(); } catch (err) { log('save failed: ' + err.message); } }, 500); };
+const saveSoon = () => {
+  clearTimeout(saveTimer);
+  const attempt = () => { // never save while Claude's commands, an FBX load or a scene restore are running
+    if (busyCmds > 0 || assetLoads > 0 || (proj && proj.restoring)) { saveTimer = setTimeout(attempt, 1500); return; }
+    try { saveProject(); } catch (err) { log('save failed: ' + err.message); }
+  };
+  saveTimer = setTimeout(attempt, MEM.saveMs);
+};
 const markDirty = () => { if (scn.baked) scn.stale = true; saveSoon(); }; // an edit after a physics bake means the bake is out of date
 
 /* ---- scene name / scenes ---- */
@@ -1047,6 +1133,7 @@ async function restoreScene(name) {
         else if (d && Array.isArray(d.rig) && d.rig.length && !hasRig(o)) createArmature(o.name, d.rig);
         if (rec && rec.physics) { scn.physics[o.name] = rec.physics; if (rec.physics.collider === false || rec.physics.margin != null) { try { buildShell(o); } catch { /* shell is optional */ } } }
       } catch (err) { notes.push(`${oname}: ${err.message}`); }
+      await sleep(MEM.gap + 20);
     }
     activeClip = (sj && sj.settings && sj.settings.clip && clips[sj.settings.clip] ? sj.settings.clip : null) || Object.keys(clips)[0] || null;
     syncAnimUI(); refresh(); if (activeClip) seek(0); else root.updateMatrixWorld(true);
@@ -1615,7 +1702,7 @@ function syncShells() {
     }
   }
 }
-$('#showcol').addEventListener('change', (e) => { showCol = e.target.checked; shells.forEach((s) => s.items.forEach((it) => { it.mesh.visible = showCol; })); });
+$('#showcol').addEventListener('change', (e) => { showCol = e.target.checked; if (showCol && MEM.low) ensureShells(); shells.forEach((s) => s.items.forEach((it) => { it.mesh.visible = showCol; })); });
 
 /* --- effective settings */
 const ownedTracks = (name) => {
@@ -1846,6 +1933,7 @@ function getVisemes(a) {
     note: ms.length ? 'lip_sync writes mouth keys on every mesh listed here.' : 'No viseme or JawOpen morph targets under this node. Use a character with viseme blendshapes (get_hierarchy shows morph_targets).' };
 }
 const envCache = new Map();
+window.__lowMemory = () => { envCache.clear(); toast('The phone is low on memory. Close other apps if the app slows down.'); }; // called by the Android shell
 async function audioEnvelope(file) {
   if (envCache.has(file)) return envCache.get(file);
   const AC = window.AudioContext || window.webkitAudioContext; if (!AC) throw new Error('This device cannot decode audio for lip sync. Pass start and end instead of audio.');
@@ -2100,18 +2188,27 @@ function openSocket() {
   ws.onopen = () => { setLink(true, 'Connected'); log('connected'); refreshVideos().catch(() => {}); };
   ws.onclose = () => { setLink(false, wanted ? 'Reconnecting…' : 'Not connected'); if (wanted) setTimeout(openSocket, 3000); };
   ws.onerror = () => log('connection error');
-  ws.onmessage = async (e) => {
+  // Commands run strictly one after another, so two requests can never touch the scene (or the autosave) at the same time.
+  ws.onmessage = (e) => {
     let m; try { m = JSON.parse(e.data); } catch { return; }
-    try {
-      const fn = commands[m.cmd]; if (!fn) throw new Error('Unknown command ' + m.cmd);
-      let result = await fn(m.args || {}); log(m.cmd + ' ok'); if (EDITS.has(m.cmd)) markDirty(); else saveSoon();
-      if (m.cmd !== 'name_scene' && needsSceneName()) { // ask Claude for a scene name before the animations are filed into a folder
-        const notice = 'ACTION REQUIRED: two or more objects are animated, so the animations will be saved in a scene folder. Call name_scene now with one short, descriptive name for the whole scene (letters, digits, _ or -, no spaces, e.g. Bank_Heist_Lobby). Until then the files stay in animations/.';
-        result = (result && typeof result === 'object' && !Array.isArray(result)) ? { ...result, action_required: notice } : { result, action_required: notice };
-      }
-      ws.send(JSON.stringify({ id: m.id, ok: true, result }));
-    } catch (err) { log(m.cmd + ' failed: ' + err.message); ws.send(JSON.stringify({ id: m.id, ok: false, error: err.message })); }
+    busyCmds++;
+    cmdChain = cmdChain.then(() => runCommand(m)).catch(() => {}).finally(() => { busyCmds--; });
   };
+}
+let cmdChain = Promise.resolve();
+async function runCommand(m) {
+  kick(1500);
+  const sock = ws; const reply = (o) => { try { if (sock && sock.readyState === 1) sock.send(JSON.stringify({ id: m.id, ...o })); } catch { /* link dropped */ } };
+  try {
+    const fn = commands[m.cmd]; if (!fn) throw new Error('Unknown command ' + m.cmd);
+    let result = await fn(m.args || {}); log(m.cmd + ' ok'); if (EDITS.has(m.cmd)) markDirty(); else saveSoon();
+    if (m.cmd !== 'name_scene' && needsSceneName()) { // ask Claude for a scene name before the animations are filed into a folder
+      const notice = 'ACTION REQUIRED: two or more objects are animated, so the animations will be saved in a scene folder. Call name_scene now with one short, descriptive name for the whole scene (letters, digits, _ or -, no spaces, e.g. Bank_Heist_Lobby). Until then the files stay in animations/.';
+      result = (result && typeof result === 'object' && !Array.isArray(result)) ? { ...result, action_required: notice } : { result, action_required: notice };
+    }
+    reply({ ok: true, result });
+  } catch (err) { log(m.cmd + ' failed: ' + (err && err.message)); reply({ ok: false, error: String((err && err.message) || err) }); }
+  kick(1500); await sleep(MEM.gap); // a short gap so the screen can draw between commands
 }
 $('#connect').addEventListener('click', () => {
   wanted = true; try { localStorage.setItem('link', JSON.stringify({ url: $('#url').value, tok: $('#token').value })); } catch {}
@@ -2124,6 +2221,9 @@ function keepAlive(on) { try { if (window.Android && window.Android.setKeepAlive
 try { const s = JSON.parse(localStorage.getItem('link') || 'null'); if (s) { $('#url').value = s.url || ''; $('#token').value = s.tok || ''; } } catch {}
 
 /* ------------------------------------------------------------------ shell wiring */
+for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'touchstart', 'touchmove', 'keydown', 'input', 'change', 'click']) document.addEventListener(ev, () => kick(), { passive: true, capture: true });
+window.addEventListener('resize', () => kick());
+{ const lm = document.getElementById('lightmode'); if (lm) { lm.checked = MEM.light; lm.addEventListener('change', () => { try { localStorage.setItem('lightMode', lm.checked ? 'on' : 'off'); } catch { /* ignore */ } toast('Light mode ' + (lm.checked ? 'on' : 'off') + '. Close and reopen the app to apply it.'); }); } }
 $('#loadbtn').addEventListener('click', () => $('#zipin').click());
 $('#libq').addEventListener('input', buildLibrary);
 $('#autorig').addEventListener('click', (e) => runBusy(e.currentTarget, async () => {
@@ -2148,6 +2248,9 @@ $('#tabs').addEventListener('click', (e) => {
 buildTree(); buildLibrary(); syncAnimUI();
 let last = performance.now();
 renderer.setAnimationLoop((now) => {
+  if (document.hidden || now - last < MEM.minFrameMs) return; // idle while hidden; 25 fps in light mode
+  if (MEM.light && !playing && now > drawUntil && now - lastDraw < 1000) return; // light mode draws only while something changes (and once a second)
+  lastDraw = now;
   const dt = (now - last) / 1000; last = now;
   if (playing && activeClip) {
     const c = clips[activeClip]; const cv = camView && camKeys.length; const end = cv ? renderDuration() : c.duration; curTime += dt;

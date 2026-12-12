@@ -73,3 +73,28 @@ export function reduceKeys(keys, kind, tol) {
   }
   out.push(keys[keys.length - 1]); return out;
 }
+
+/**
+ * Chain a retargeted library track into an existing track (apply_clip with start/blend).
+ *   existing: sorted keys of this bone/channel ([] if none). incoming: the library clip's keys, times from 0.
+ *   start: where the clip begins; speed: time scale (2 = twice as fast); blend: seconds of blend from the current pose into the clip's first pose;
+ *   end: start + the clip's duration; isQuat: keys are [t,x,y,z,w] (slerped), else [t,...] (lerped); rest: the bone's rest value (used when it has no keys).
+ * Keys outside [start - blend, end] are kept. A hold key at start - blend carries the pose evaluated from the existing keys, so the old motion does
+ * not slowly drift into the clip's first key (and a bone with no keys holds its rest pose until then); a hold key at `end` keeps the last pose.
+ */
+export const HOLD = 1e-3;
+export function mergeTrack(existing, incoming, { start = 0, speed = 1, blend = 0, end, isQuat = false, rest = null }) {
+  const shifted = incoming.map((k) => [start + k[0] / speed, ...k.slice(1)]);
+  if (!shifted.length) return existing.slice();
+  const last = shifted[shifted.length - 1]; const stop = end != null ? end : last[0];
+  const cutLo = start > 1e-9 ? start - Math.max(blend, HOLD) : start;
+  const eval_ = (t) => (existing.length ? (isQuat ? slerpKeys(existing, t) : lerpKeys(existing, t)) : rest);
+  const out = existing.filter((k) => k[0] < cutLo - 1e-6 || k[0] > stop + 1e-6);
+  if (start > 1e-9) { const v = eval_(cutLo); if (v) out.push([cutLo, ...v]); }
+  out.push(...shifted);
+  if (last[0] < stop - 1e-6 && !out.some((k) => Math.abs(k[0] - stop) < 1e-4)) out.push([stop, ...last.slice(1)]);
+  out.sort((a, b) => a[0] - b[0]);
+  const res = []; // two keys at the same time: the later one (the clip's) wins
+  for (const k of out) { if (res.length && Math.abs(res[res.length - 1][0] - k[0]) < 1e-4) res[res.length - 1] = k; else res.push(k); }
+  return res;
+}

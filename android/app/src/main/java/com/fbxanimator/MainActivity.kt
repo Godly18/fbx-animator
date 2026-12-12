@@ -328,6 +328,14 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    /** Android says memory is short: let the page drop its caches (and tell the user once). */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            try { web.evaluateJavascript("window.__lowMemory && window.__lowMemory()", null) } catch (e: Throwable) { }
+        }
+    }
+
     override fun onDestroy() {
         if (isFinishing) stopService(Intent(this, KeepAliveService::class.java))
         web.destroy()

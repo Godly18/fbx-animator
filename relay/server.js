@@ -49,7 +49,7 @@ function pingPhone(timeoutMs = 2000) {
   });
 }
 
-function call(cmd, args = {}, timeoutMs = 60000) {
+function call(cmd, args = {}, timeoutMs = 120000) {
   return new Promise((resolve, reject) => {
     if (!phone || phone.readyState !== 1) return reject(new Error('The Android app is not connected. Open the Link tab in the app and tap Connect.'));
     const id = nextId++;
@@ -69,7 +69,7 @@ function buildServer() {
   const text = (r) => ({ content: [{ type: 'text', text: JSON.stringify(r) }] });
   const fail = (e) => ({ isError: true, content: [{ type: 'text', text: e.message }] });
   const tool = (name, desc, shape, cmd) => server.tool(name, desc, shape, async (args) => {
-    try { return text(await call(cmd || name, args, SLOW.has(name) ? 240000 : 60000)); } catch (e) { return fail(e); }
+    try { return text(await call(cmd || name, args, SLOW.has(name) ? 300000 : 120000)); } catch (e) { return fail(e); }
   });
 
   tool('list_library',
@@ -103,8 +103,13 @@ function buildServer() {
     {});
 
   tool('apply_clip',
-    'Retarget a library animation clip (for example idle, walk, run, sit, faint) onto a rigged character by bone name. Hips movement is scaled to the character. Characters can share one clip name, so apply the same clip to several characters, then edit with set_keyframe.',
-    { character: z.string().describe('Top-level object name, e.g. Dennis'), clip: z.string(), source: z.string().optional().describe('Animation file name if the clip is not in HumanoidRig_AllClips'), as: z.string().optional().describe('Name of the clip to create or add to') });
+    'Retarget a library animation clip (for example idle, walk, run, sit, faint) onto a rigged character by bone name. Hips movement is scaled to the character. Characters can share one clip name, so apply the same clip to several characters, then edit with set_keyframe. To CHAIN several clips one after another in the same scene clip, give start: apply_clip(char, clip A, as "main", start 2), then clip B with start = A end + 0.2 (the result returns end), and so on. With start the clip is placed at that time (merge): only the bones the library clip animates are touched, their keys inside [start - blend, start + duration] are replaced, all other keys stay; a hold key at start - blend keeps the existing pose (a first clip at start 2 holds the rest pose until then, no drift) and a hold key at the end keeps the last pose. The target clip grows to at least start + duration and keeps its loop flag. Without start, mode or speed the old behaviour applies: the clip\'s own times, replacing the animated bones from t=0.',
+    { character: z.string().describe('Top-level object name, e.g. Dennis'), clip: z.string(), source: z.string().optional().describe('Animation file name if the clip is not in HumanoidRig_AllClips'), as: z.string().optional().describe('Name of the clip to create or add to'),
+      start: z.number().min(0).optional().describe('Seconds in the target clip where the library clip begins (default 0; giving it selects merge mode)'),
+      blend: z.number().min(0).optional().describe('Seconds of blend from the current pose into the new clip (default 0.2; limited to start)'),
+      mode: z.enum(['merge', 'replace']).optional().describe('merge (default when start is given) keeps existing keys outside the inserted range; replace swaps the animated bones\' tracks (the old behaviour, default without start)'),
+      speed: z.number().min(0.1).max(4).optional().describe('Playback speed of the library clip (default 1; 2 = twice as fast, half the duration)'),
+      carry_position: z.boolean().optional().describe('Hips: start the clip from where the hips are at start (X and Z shifted, height from the clip) instead of its own starting spot. Use for walk/run chains.') });
 
   tool('set_morph',
     'Set face morph targets (blendshapes) on a mesh such as Dennis_Body: Blink_L, Blink_R, EyesClosed, JawOpen, Smile, Frown, BrowUp, BrowAngry, Surprise, and the 15 mouth visemes viseme_sil, _PP, _FF, _TH, _DD, _kk, _CH, _SS, _nn, _RR, _aa, _E, _ih, _oh, _ou (older characters: viseme_I, _O, _U, _FV, _MBP). Weights 0 to 1. Pass time to keyframe them in the active clip. For dialogue use lip_sync / add_dialogue instead of keying visemes by hand; use set_morph for expressions and single mouth poses.',
@@ -247,7 +252,7 @@ function buildServer() {
       const results = []; let failed = 0; let notice = null;
       for (const [i, c] of commands.entries()) {
         try {
-          const r = await call(c.tool, c.args || {}, SLOW.has(c.tool) ? 240000 : 60000);
+          const r = await call(c.tool, c.args || {}, SLOW.has(c.tool) ? 300000 : 120000);
           if (r && r.action_required) notice = r.action_required;
           results.push(return_results ? { i, tool: c.tool, ok: true, result: r } : { i, tool: c.tool, ok: true });
         } catch (e) {
