@@ -336,10 +336,19 @@ async function loadAnimSource(e) {
 }
 async function findClipSource(clip, source) {
   const anims = lib.filter((x) => x.kind === 'animation');
+  const norm = (n) => String(n || '').toLowerCase().replace(/\.fbx$/, '').replace(/^anim_/, '');
+  const want = norm(clip);
+  const named = anims.filter((x) => norm(x.name) === want || norm(String(x.path || '').split('/').pop()) === want);
   const cands = source
     ? anims.filter((x) => x.name.toLowerCase() === String(source).toLowerCase() || x.path === source)
-    : [...anims.filter((x) => x.name === `anim_${clip}`), ...anims.filter((x) => /allclips/i.test(x.name))];
-  for (const e of cands) { await loadAnimSource(e); const ac = animSrc.get(e.path).clips.find((c) => c.name === clip); if (ac) return { ac, s: animSrc.get(e.path) }; }
+    : [...named, ...anims.filter((x) => /allclips/i.test(x.name) && !named.includes(x))];
+  for (const e of cands) {
+    await loadAnimSource(e); const sc = animSrc.get(e.path);
+    let ac = sc.clips.find((c) => c.name === clip) || sc.clips.find((c) => norm(c.name) === want);
+    // a single-clip file named after the clip: its internal take may be called anything ("Take 001", "mixamo.com", ...)
+    if (!ac && named.includes(e) && sc.clips.length) ac = sc.clips.slice().sort((a, b) => b.duration - a.duration)[0];
+    if (ac) return { ac, s: sc };
+  }
   throw new Error(`Clip "${clip}" not found. Call list_animations for the available clips.`);
 }
 async function listAnimations() {
