@@ -1,0 +1,83 @@
+name: Physics simulate
+
+# Dispatched by the FBX Animator app ("Run on server"). The phone uploads the physics package to the bucket (presigned link from the relay),
+# this job runs the same simulate() the app runs, with Rapier in Node, and uploads the result to the presigned result link. The phone polls for it.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Job id (phys-YYYYMMDDHHMMSS-xxxx)"
+        required: true
+        type: string
+      package_url:
+        description: "https URL of the physics package (presigned GET)"
+        required: true
+        type: string
+      result_put_url:
+        description: "https URL the result is PUT to (presigned PUT)"
+        required: true
+        type: string
+
+run-name: Physics ${{ inputs.job }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: physics-${{ inputs.job }}
+  cancel-in-progress: true
+
+env:
+  JOB_ID: ${{ inputs.job }}
+  PACKAGE_URL: ${{ inputs.package_url }}
+  RESULT_PUT_URL: ${{ inputs.result_put_url }}
+
+jobs:
+  simulate:
+    name: Simulate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate inputs
+        run: |
+          if ! [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{1,60}$ ]]; then echo "::error::Invalid job id"; exit 1; fi
+          for u in "$PACKAGE_URL" "$RESULT_PUT_URL"; do case "$u" in https://*) ;; *) echo "::error::links must be https"; exit 1;; esac; done
+          echo "::add-mask::$PACKAGE_URL"
+          echo "::add-mask::$RESULT_PUT_URL"
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            physics-runner
+            android/app/src/main/assets/www
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the physics engine
+        working-directory: physics-runner
+        run: npm install --no-audit --no-fund --loglevel=error
+
+      # physics.js and physjob.js are ES modules without a package.json next to them
+      - name: Mark the shared modules as ES modules
+        run: echo '{"type":"module"}' > android/app/src/main/assets/www/package.json
+
+      - name: Download the package
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-delay 3 -o package.bin "$PACKAGE_URL"
+          ls -l package.bin
+
+      - name: Simulate
+        id: sim
+        run: node physics-runner/run.mjs --in package.bin --out result.bin
+
+      # runs after a failure too: the result then holds the error, so the phone does not have to wait for a timeout
+      - name: Upload the result
+        if: always() && hashFiles('result.bin') != ''
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 4 --retry-delay 3 -X PUT --data-binary @result.bin "$RESULT_PUT_URL" > /dev/null
+          echo "Uploaded result.bin ($(stat -c %s result.bin) bytes)"

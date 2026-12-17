@@ -6,7 +6,8 @@ import { unzipSync, zipSync, strToU8 } from 'three/addons/libs/fflate.module.js'
 import { suggestJoints } from './rigmath.js';
 import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys, mergeTrack } from './clipmath.js';
 import { parseFbxBytes, buildArmature } from './scenebuild.js';
-import { loadRapier, inflateMesh, autoMargin, simulate } from './physics.js';
+import { loadRapier, inflateMesh, autoMargin, simulateAsync } from './physics.js';
+import { runOnServer } from './physremote.js';
 import { normalizeKeys, cameraPoseAt, orbitKeys, renderLength, clipTime } from './camtrack.js';
 import { applyLinks, releaseAll, ownedCount, normalizeLink, addLink, removeLinkFrom, assertNoLoop, spliceKeys, worldToRel, relToWorld, decompose, activeLink, HOLD_EPS } from './parenting.js';
 import { normalizeCues, normalizeStyle, activeCue, drawCue, splitCue, shiftCues, toSRT } from './subtitles.js';
@@ -1388,9 +1389,9 @@ async function relayApi(path, opt = {}) {
   if (!r.ok || j.ok === false) throw new Error(j.error || `Relay said ${r.status}`);
   return j;
 }
-function putWithProgress(url, blob, onProgress) {
+function putWithProgress(url, blob, onProgress, type = 'application/zip') {
   return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest(); x.open('PUT', url); x.setRequestHeader('Content-Type', 'application/zip');
+    const x = new XMLHttpRequest(); x.open('PUT', url); x.setRequestHeader('Content-Type', type);
     x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
     x.onload = () => (x.status >= 200 && x.status < 300 ? resolve() : reject(new Error(`Upload to the bucket failed (${x.status}). If this is a CORS error, see docs/relay-storage.md.`)));
     x.onerror = () => reject(new Error('Upload to the bucket failed (network or CORS). See docs/relay-storage.md.')); x.send(blob);
@@ -1765,14 +1766,56 @@ function heldPart(o, margin) {
   if (box.isEmpty()) return null; const ws = new V3(); o.matrixWorld.decompose(new V3(), new Q(), ws); const size = box.getSize(new V3());
   return { h: [Math.abs(size.x * ws.x) / 2 + margin, Math.abs(size.y * ws.y) / 2 + margin, Math.abs(size.z * ws.z) / 2 + margin], c: box.getCenter(new V3()) };
 }
+/* ---- where the physics runs: on a GitHub runner ("server") or in small slices on this phone, with progress and Cancel ---- */
+const phys = { busy: false, cancel: false, last: null };
+const physWhere = () => { try { return localStorage.getItem('physWhere') === 'phone' ? 'phone' : 'server'; } catch { return 'server'; } };
+function physProgress(text, frac) {
+  const box = $('#physprog'); if (!box) return; box.hidden = false; $('#physmsg').textContent = text; setStatus(text);
+  const bar = $('#physbar'); if (frac == null) bar.classList.add('wait'); else { bar.classList.remove('wait'); bar.style.width = Math.max(2, Math.min(100, Math.round(frac * 100))) + '%'; }
+}
+function physEnd() { const box = $('#physprog'); if (box) box.hidden = true; ['#phys-server', '#phys-phone'].forEach((q) => { const b = $(q); if (b) b.disabled = false; }); }
+const physStop = () => { if (phys.cancel) throw Object.assign(new Error('Physics cancelled.'), { name: 'Cancelled' }); };
+const nextTurn = () => new Promise((r) => setTimeout(r, 0));
+async function runPhysicsJob(cfg, where) {
+  const want = where === 'phone' || where === 'server' ? where : physWhere(); let fellBack = null; const t0 = performance.now();
+  if (want === 'server') {
+    try {
+      const { repo, token } = ghConfig(); if (!token) throw new Error('no GitHub token is set (Scenes tab)');
+      const { res, seconds } = await runOnServer(cfg, {
+        repo, relayApi, gh,
+        putBytes: (url, bytes, onP) => putWithProgress(url, new Blob([bytes]), onP, 'application/octet-stream'),
+        getBytes: async (url) => { const r = await fetch(url, { cache: 'no-store' }); if (r.status === 404) { try { await r.arrayBuffer(); } catch { /* ignore */ } return null; } if (!r.ok) throw new Error(`result download said ${r.status}`); return new Uint8Array(await r.arrayBuffer()); },
+        onStatus: physProgress, cancelled: () => phys.cancel,
+      });
+      return { res, ran_on: 'server', seconds: +seconds.toFixed(1) };
+    } catch (e) {
+      if (e && e.name === 'Cancelled') throw e;
+      fellBack = e.message || String(e); log('physics server run failed: ' + fellBack); toast('Server unavailable: running on this phone instead.');
+    }
+  }
+  physProgress('Phone: loading the physics engine…', null); await nextTurn(); physStop();
+  const R = await loadRapier(); physStop();
+  const res = await simulateAsync(R, cfg, {
+    sliceMs: MEM.light ? 30 : 50, cancelled: () => phys.cancel, tick: () => { kick(300); return nextTurn(); },
+    onProgress: (p) => physProgress(p.phase === 'build' ? `Phone: building collision shapes ${p.done}/${p.total}` : `Phone: simulating ${Math.round((100 * p.done) / Math.max(1, p.total))}%`, p.phase === 'build' ? p.done / Math.max(1, p.total) * 0.1 : 0.1 + 0.9 * p.done / Math.max(1, p.total)),
+  });
+  return { res, ran_on: 'phone', seconds: +((performance.now() - t0) / 1000).toFixed(1), ...(fellBack ? { server_failed: fellBack } : {}) };
+}
 async function simulatePhysics(a = {}) {
+  if (phys.busy) throw new Error('A physics run is already in progress. Wait for it or press Cancel in the app.');
+  phys.busy = true; phys.cancel = false; ['#phys-server', '#phys-phone'].forEach((q) => { const b = $(q); if (b) b.disabled = true; }); physProgress('Physics: reading the scene…', null);
+  const keepTime = curTime;
+  try { return await simulatePhysicsRun(a); }
+  catch (err) { try { restPose(); seek(Math.min(keepTime, (getClip() || { duration: keepTime }).duration)); } catch { /* the scene is as it was */ } if (err && err.name === 'Cancelled') toast('Physics cancelled.'); throw err; }
+  finally { phys.busy = false; phys.cancel = false; physEnd(); }
+}
+async function simulatePhysicsRun(a = {}) {
   const c = getClip(); const fps = Math.max(1, rcfg.fps || 30);
   const from = Math.max(0, +a.from || 0); const to = Math.max(from + 1 / fps, a.to != null ? +a.to : Math.max(c.duration, from + 1 / fps));
   const F = Math.round((to - from) * fps); if (F > 60 * 600) throw new Error('That range is too long to simulate in one go (limit 10 minutes); use from/to.');
   ensureShells(); const linkedKids = new Set(scn.links.map((l) => l.child)); // a parented object follows its parent: its collider goes where the parent goes
   const objs = physObjects().filter((o) => colData.has(o.name));
   if (!objs.length) throw new Error('No objects with colliders.');
-  setStatus('Loading physics engine…'); const R = await loadRapier();
   const upm = unitsPerMeter(); const W = scn.world || {};
   // the animator's own keys drive the targets (never the previous bake)
   const author = { tracks: Object.fromEntries(Object.entries(c.tracks).map(([n, tr]) => [n, { ...tr, p: authored(tr, 'p'), q: authored(tr, 'q') }])) };
@@ -1806,6 +1849,7 @@ async function simulatePhysics(a = {}) {
       return x.eff.mode === 'static' ? { type: 'trimesh', positions: out, index: M.index } : { type: 'hull', points: out };
     }) };
   }
+  let lastYield = performance.now();
   for (let f = 0; f <= F; f++) {
     sample(author, from + f / fps); root.updateMatrixWorld(true);
     for (const x of info) {
@@ -1820,12 +1864,13 @@ async function simulatePhysics(a = {}) {
       });
       if (f === 0 && x.h) { x.h.parent.updateWorldMatrix(true, false); x.toLocal = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().copy(x.h.parent.matrixWorld).invert()); }
     }
-    if (f % 100 === 0) { setStatus(`Physics: reading poses ${Math.round((100 * f) / F)}%`); await new Promise((r) => setTimeout(r, 0)); }
+    if (performance.now() - lastYield > 40) { physStop(); physProgress(`Physics: reading poses ${Math.round((100 * f) / F)}%`, null); kick(300); await nextTurn(); lastYield = performance.now(); }
   }
   const bodies = info.map((x) => ({ name: x.name, mode: x.eff.mode, mass: x.eff.mass, friction: x.eff.friction, restitution: x.eff.restitution, linear_damping: x.eff.linear_damping, angular_damping: x.eff.angular_damping,
     accel: x.eff.accel, lock_rotation: x.eff.lock_rotation || x.rig, release_at: x.eff.release_at || 0, velocity: x.eff.velocity, shape: x.shape, targets: x.tg }));
-  setStatus('Physics: simulating…'); await new Promise((r) => setTimeout(r, 20));
-  const res = simulate(R, { upm, gravity: W.gravity ?? 9.81, fps, from, to, substeps: 4, floor: W.floor_y ?? null, bodies });
+  physStop();
+  const job = await runPhysicsJob({ upm, gravity: W.gravity ?? 9.81, fps, from, to, substeps: 4, floor: W.floor_y ?? null, bodies }, a.where); const res = job.res; physStop();
+  physProgress('Physics: writing the result…', 1);
   lastSim = { from, fps, upm, off: {}, moved: {}, contacts: res.contacts }; // for the performance layer: where were driven bodies held back, what did loose things do
   for (const x of info) {
     const out = res.bodies[x.name]; if (!out) continue;
@@ -1856,9 +1901,29 @@ async function simulatePhysics(a = {}) {
   c.duration = Math.max(c.duration, to); scn.baked = true; scn.stale = false;
   restPose(); syncAnimUI(); seek(Math.min(curTime, c.duration)); saveSoon(); setStatus('Physics done');
   const bodiesOut = info.map((x) => ({ object: x.name, mode: x.eff.mode, mass: x.eff.mass, collider: x.rig ? `${x.d.rig.length} body pieces following the pose` : `${x.d.meshes.length} mesh collider(s)` }));
-  return { simulated: { from, to, frames: F, fps, units_per_meter: upm }, bodies: bodiesOut, tracks_written: written, contacts: res.contacts.map((k) => ({ ...k })).slice(0, 200), contacts_total: res.contacts.length,
+  phys.last = { ran_on: job.ran_on, seconds: job.seconds, server_failed: job.server_failed || null, frames: F };
+  return { simulated: { from, to, frames: F, fps, units_per_meter: upm, ran_on: job.ran_on, seconds: job.seconds, ...(job.server_failed ? { server_failed: job.server_failed } : {}) }, bodies: bodiesOut, tracks_written: written, contacts: res.contacts.map((k) => ({ ...k })).slice(0, 200), contacts_total: res.contacts.length,
     note: 'Keys written into the animation. Authored keys are kept: edit and call simulate_physics again, or clear_physics_bake to go back.' };
 }
+function syncPhysUI() {
+  const w = physWhere(); const sv = $('#phys-server'), ph = $('#phys-phone'); if (!sv || !ph) return;
+  sv.classList.toggle('primary', w === 'server'); ph.classList.toggle('primary', w === 'phone');
+  const n = $('#physnote'); if (n) n.textContent = `Claude's physics runs use: ${w === 'server' ? 'the server (falls back to the phone if it cannot be reached)' : 'this phone'}. The button you tap sets this.`
+    + (phys.last ? ` Last run: ${phys.last.ran_on === 'server' ? 'server' : 'phone'}, ${phys.last.seconds} s${phys.last.server_failed ? ` (server failed: ${phys.last.server_failed})` : ''}.` : '');
+}
+async function physButton(where) {
+  if (phys.busy) return toast('Physics is already running.');
+  try { localStorage.setItem('physWhere', where); } catch { /* storage blocked: the choice lasts until restart */ }
+  syncPhysUI();
+  try {
+    await perfBeforeCommand('simulate_physics'); const r = await simulatePhysics({ where }); syncPhysUI();
+    const x = r.simulated; toast(`Physics done on the ${x.ran_on === 'server' ? 'server' : 'phone'} in ${x.seconds} s` + (x.server_failed ? ' (the server failed, so the phone did it)' : ''));
+  } catch (err) { syncPhysUI(); if (!(err && err.name === 'Cancelled')) toast(err.message || String(err)); }
+}
+$('#phys-server').addEventListener('click', () => physButton('server'));
+$('#phys-phone').addEventListener('click', () => physButton('phone'));
+$('#physcancel').addEventListener('click', () => { phys.cancel = true; $('#physmsg').textContent = 'Cancelling…'; });
+syncPhysUI();
 function clearPhysicsBake() {
   let n = 0;
   for (const c of Object.values(clips)) for (const tr of Object.values(c.tracks)) if (tr.src) { for (const k of Object.keys(tr.src)) tr[k] = tr.src[k]; delete tr.src; n++; }

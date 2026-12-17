@@ -61,6 +61,9 @@ function call(cmd, args = {}, timeoutMs = 120000) {
 
 /* ---------------------------------------------------------- MCP tools */
 const SLOW = new Set(['add_assets', 'auto_rig', 'apply_clip', 'list_animations', 'suggest_rig', 'create_armature', 'open_scene', 'list_audio', 'set_audio', 'simulate_physics', 'lip_sync', 'add_dialogue', 'act', 'edit_action', 'remove_action', 'get_performance', 'solve_performance']); // loading FBX on a phone can take a while
+// physics can take minutes (on a server job: upload, runner start, simulate, download), so these wait longer
+const PHYS = new Set(['simulate_physics', 'get_performance', 'solve_performance', 'act', 'edit_action', 'remove_action']);
+const waitMs = (n) => (PHYS.has(n) ? 900000 : SLOW.has(n) ? 300000 : 120000);
 const vec3 = z.tuple([z.number(), z.number(), z.number()]);
 const spaceEnum = z.enum(['local', 'world']).optional().describe('local = relative to the parent node (default). world = scene axes.');
 
@@ -69,7 +72,7 @@ function buildServer() {
   const text = (r) => ({ content: [{ type: 'text', text: JSON.stringify(r) }] });
   const fail = (e) => ({ isError: true, content: [{ type: 'text', text: e.message }] });
   const tool = (name, desc, shape, cmd) => server.tool(name, desc, shape, async (args) => {
-    try { return text(await call(cmd || name, args, SLOW.has(name) ? 300000 : 120000)); } catch (e) { return fail(e); }
+    try { return text(await call(cmd || name, args, waitMs(name))); } catch (e) { return fail(e); }
   });
 
   tool('list_library',
@@ -184,8 +187,8 @@ function buildServer() {
     { node: z.string(), mode: z.enum(['static', 'driven', 'dynamic', 'kinematic']).optional(), collider: z.boolean().optional(), mass: z.number().positive().optional(), friction: z.number().min(0).optional(), restitution: z.number().min(0).max(1.5).optional(), linear_damping: z.number().min(0).optional(), angular_damping: z.number().min(0).optional(), drive_accel: z.number().positive().optional(), release_at: z.number().min(0).optional(), velocity: vec3.optional(), margin: z.number().min(0).optional(), lock_rotation: z.boolean().optional(), movable: z.boolean().optional().describe('true = this object can be pushed and knocked: it takes force from whatever hits it (mode dynamic); false = immovable scenery (mode static). Ignored if mode is given.') });
   tool('set_physics_world', 'Physics world settings for this scene: gravity (m/s2, default 9.81) and units_per_meter (1 if the scene is in metres, 100 if in cm; auto-detected from character height by default) and floor_y (height of an invisible ground plane so dynamic things do not fall forever; leave unset if the scene has its own floor object).', { gravity: z.number().optional(), units_per_meter: z.number().positive().optional(), floor_y: z.number().optional() });
   tool('simulate_physics',
-    'Run the physics over the scene (or from/to seconds) and write the result into the animation keyframes. Colliders cannot pass through each other; dynamic bodies react to hits according to mass, friction and restitution. Returns the contacts (time, pair, speed) so you can time impact sounds with set_audio. Call it after animating and before the render; editing keys afterwards marks it stale.',
-    { from: z.number().min(0).optional(), to: z.number().min(0).optional() });
+    'Run the physics over the scene (or from/to seconds) and write the result into the animation keyframes. Colliders cannot pass through each other; dynamic bodies react to hits according to mass, friction and restitution. Returns the contacts (time, pair, speed) so you can time impact sounds with set_audio. Call it after animating and before the render; editing keys afterwards marks it stale. It runs where the user chose in the app (Animate tab: "Run on server" = a GitHub runner, fast and the phone stays free; "Run on this phone" = in small slices with a progress bar). Pass where to override for this call. If the server cannot be reached it falls back to the phone by itself. The user can cancel from the app.',
+    { from: z.number().min(0).optional(), to: z.number().min(0).optional(), where: z.enum(['server', 'phone', 'auto']).optional().describe('server, phone, or auto (default: the app\'s current choice)') });
   tool('get_physics', 'Show the collider/rigidbody settings of the objects in the scene and whether the last bake is stale.', {});
   tool('clear_physics_bake', 'Undo a physics bake: restore the keyframes you authored.', {});
 
@@ -297,7 +300,7 @@ function buildServer() {
       const results = []; let failed = 0; let notice = null;
       for (const [i, c] of commands.entries()) {
         try {
-          const r = await call(c.tool, c.args || {}, SLOW.has(c.tool) ? 300000 : 120000);
+          const r = await call(c.tool, c.args || {}, waitMs(c.tool));
           if (r && r.action_required) notice = r.action_required;
           results.push(return_results ? { i, tool: c.tool, ok: true, result: r } : { i, tool: c.tool, ok: true });
         } catch (e) {

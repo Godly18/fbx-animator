@@ -15,10 +15,10 @@ export function r2FromEnv(env) {
 }
 export const ttlHours = (env) => Number(env.VIDEO_TTL_HOURS) > 0 ? Number(env.VIDEO_TTL_HOURS) : 48;
 
-// Delete videos older than the TTL, job packages older than 24 h and status files older than 72 h.
+// Delete videos older than the TTL, job packages and physics jobs older than 24 h and status files older than 72 h.
 export async function sweep(r2, { ttl = 48, now = () => new Date(), log = () => {} } = {}) {
   let deleted = 0;
-  for (const [prefix, hours] of [['videos/', ttl], ['jobs/', 24], ['status/', 72]]) {
+  for (const [prefix, hours] of [['videos/', ttl], ['jobs/', 24], ['phys/', 24], ['status/', 72]]) {
     const cutoff = now().getTime() - hours * HOUR;
     for (const o of await r2.list(prefix)) if (o.lastModified.getTime() < cutoff) { await r2.delete(o.key); deleted++; log(`sweep: deleted ${o.key}`); }
   }
@@ -85,6 +85,11 @@ export function registerApi(app, { token, getPhoneConnected = () => false, log =
       const id = needId(body); const expires_in = 7200;
       return { key: `jobs/${id}/package.zip`, put_url: needR2().presignPut(`jobs/${id}/package.zip`, { expires: expires_in }), expires_in };
     },
+    // Physics offload: links for one job. The phone PUTs the package, the GitHub runner GETs it and PUTs the result, the phone GETs the result.
+    'POST /jobs/physics-urls': async ({ body }) => {
+      const id = needId(body); const r = needR2(); const expires_in = 7200; const pk = `phys/${id}/package.bin`, rk = `phys/${id}/result.bin`;
+      return { id, package_put_url: r.presignPut(pk, { expires: expires_in }), package_get_url: r.presignGet(pk, { expires: expires_in }), result_put_url: r.presignPut(rk, { expires: expires_in }), result_get_url: r.presignGet(rk, { expires: expires_in }), expires_in };
+    },
     'POST /jobs/package-url': async ({ body }) => {
       const id = needId(body); const r = needR2(); const expires_in = 6 * 3600;
       if (!(await r.list(`jobs/${id}/package.zip`)).length) throw httpError(404, 'The package has not been uploaded yet.');
@@ -144,7 +149,7 @@ export function registerApi(app, { token, getPhoneConnected = () => false, log =
   let timers = [];
   if (r2 && maintenance) {
     (async () => {
-      for (const [what, fn] of [['lifecycle rules', () => r2.putLifecycle([{ id: 'videos', prefix: 'videos/', days: 2 }, { id: 'jobs', prefix: 'jobs/', days: 1 }, { id: 'status', prefix: 'status/', days: 3 }])], ['CORS rules', () => r2.putCors()]]) {
+      for (const [what, fn] of [['lifecycle rules', () => r2.putLifecycle([{ id: 'videos', prefix: 'videos/', days: 2 }, { id: 'jobs', prefix: 'jobs/', days: 1 }, { id: 'phys', prefix: 'phys/', days: 1 }, { id: 'status', prefix: 'status/', days: 3 }])], ['CORS rules', () => r2.putCors()]]) {
         try { await fn(); log(`R2 ${what} applied`); } catch (e) { log(`R2 ${what} not applied (${e.message}); the hourly sweep still enforces retention`); }
       }
     })();

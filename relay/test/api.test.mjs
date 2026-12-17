@@ -5,7 +5,7 @@ import { mkdtemp, writeFile, chmod, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
 import { createR2 } from '../r2.js';
-import { registerApi } from '../api.js';
+import { registerApi, sweep } from '../api.js';
 import { startFakeS3, put } from './fake-s3.mjs';
 
 const TOKEN = 'test-token-0123456789';
@@ -193,4 +193,33 @@ test('jobs/kaggle: friendly error and failed status when the CLI is missing', as
     assert.equal(r.status, 502); assert.match(r.json.error, /pip install kaggle/);
     assert.equal(JSON.parse(t.s3.objects.get('status/x1.json').body).phase, 'failed');
   } finally { process.env.PATH = saved; await t.close(); }
+});
+
+test('jobs/physics-urls: package and result links for the GitHub runner; stale physics jobs are swept', async () => {
+  const t = await setup();
+  try {
+    const r = (await t.call('POST', '/api/jobs/physics-urls', { body: { id: 'phys-20260110120000-ab12' } })).json;
+    const path = (u) => new URL(u).pathname;
+    assert.equal(path(r.package_put_url), '/bkt/phys/phys-20260110120000-ab12/package.bin'); assert.equal(path(r.package_get_url), '/bkt/phys/phys-20260110120000-ab12/package.bin');
+    assert.equal(path(r.result_put_url), '/bkt/phys/phys-20260110120000-ab12/result.bin'); assert.equal(path(r.result_get_url), '/bkt/phys/phys-20260110120000-ab12/result.bin');
+    for (const u of [r.package_put_url, r.result_put_url, r.package_get_url, r.result_get_url]) assert.equal(new URL(u).searchParams.get('X-Amz-SignedHeaders'), 'host');
+    // the whole round trip through the bucket: phone PUTs the package, runner GETs it and PUTs the result, the phone polls (404 until it is there)
+    assert.equal((await fetch(r.result_get_url)).status, 404);
+    assert.equal((await fetch(r.package_put_url, { method: 'PUT', body: 'pkg-bytes' })).status, 200);
+    assert.equal(await (await fetch(r.package_get_url)).text(), 'pkg-bytes');
+    assert.equal((await fetch(r.result_put_url, { method: 'PUT', body: 'result-bytes' })).status, 200);
+    assert.equal(await (await fetch(r.result_get_url)).text(), 'result-bytes');
+    for (const id of ['../x', 'a b', '', undefined]) assert.equal((await t.call('POST', '/api/jobs/physics-urls', { body: { id } })).status, 400);
+    assert.equal((await t.call('POST', '/api/jobs/physics-urls', { body: { id: 'x' }, auth: false })).status, 401);
+    // sweep: physics jobs older than 24 h go, fresh ones stay
+    put(t.s3, 'phys/old/package.bin', 'x', ago(30)); put(t.s3, 'phys/new/package.bin', 'x', ago(2));
+    const r2 = createR2({ endpoint: t.s3.endpoint, accessKeyId: 'AK', secretAccessKey: 'SK', bucket: 'bkt', now: () => NOW });
+    await sweep(r2, { ttl: 48, now: () => NOW });
+    assert.ok(!t.s3.objects.has('phys/old/package.bin')); assert.ok(t.s3.objects.has('phys/new/package.bin'));
+  } finally { await t.close(); }
+});
+
+test('jobs/physics-urls without R2 is a 503', async () => {
+  const t = await setup({ withR2: false });
+  try { assert.equal((await t.call('POST', '/api/jobs/physics-urls', { body: { id: 'a' } })).status, 503); } finally { await t.close(); }
 });

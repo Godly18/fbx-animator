@@ -72,10 +72,13 @@ function qslerp(a, b, f) {
  *                          a rig is a character's body pieces that follow its current pose, frame by frame,
  *                   targets: { p: Float64Array(3*(F+1)), q: Float64Array(4*(F+1)), vis: Uint8Array(F+1) } }] }
  * Returns { frames, bodies: { name: { p, q } } (scene units, one pose per frame), contacts: [{t, a, b, speed}] }.
+ * simulateSteps is the same run as a generator: it yields {phase:'build'|'step', done, total} between bodies and between frames, so a caller can
+ * hand the screen back in between (see simulateAsync) or stop early (generator.return() frees the world). simulate() runs it straight through.
  */
-export function simulate(R, cfg) {
+export function* simulateSteps(R, cfg) {
   const { upm, fps, from, substeps = 4 } = cfg; const F = Math.max(1, Math.round((cfg.to - from) * fps)); const dt = 1 / (fps * substeps);
   const world = new R.World({ x: 0, y: -cfg.gravity, z: 0 }); world.timestep = dt;
+  try {
   if (cfg.floor != null) world.createCollider(R.ColliderDesc.cuboid(2000, 0.5, 2000).setTranslation(0, cfg.floor / upm - 0.5, 0).setFriction(0.8));
   const queue = new R.EventQueue(true); const byCollider = new Map();
   const tgt = (b, f) => { const i = Math.min(F, Math.max(0, f)); const k = Math.floor(i), r = i - k, k2 = Math.min(F, k + 1), T = b.targets;
@@ -125,6 +128,7 @@ export function simulate(R, cfg) {
     if (b.mode === 'driven') { const t1 = tgt(b, 1 / substeps); body.setLinvel({ x: (t1.p[0] - t0.p[0]) / dt, y: (t1.p[1] - t0.p[1]) / dt, z: (t1.p[2] - t0.p[2]) / dt }, true); }
     live.push({ b, body, released: false, enabled: true });
     b.out = { p: new Float64Array(3 * (F + 1)), q: new Float64Array(4 * (F + 1)) };
+    yield { phase: 'build', done: live.length, total: cfg.bodies.length };
   }
   const contacts = []; const lastHit = new Map(); const vel = (name) => { const L = live.find((x) => x.b.name === name); const v = L && L.body.linvel(); return v ? [v.x, v.y, v.z] : [0, 0, 0]; };
   const record = (f) => { for (const L of live) { const p = L.body.translation(), q = L.body.rotation(); L.b.out.p.set([p.x * upm, p.y * upm, p.z * upm], 3 * f); L.b.out.q.set([q.x, q.y, q.z, q.w], 4 * f); } };
@@ -163,9 +167,26 @@ export function simulate(R, cfg) {
       });
     }
     record(f + 1);
+    yield { phase: 'step', done: f + 1, total: F };
   }
   const out = {}; for (const L of live) out[L.b.name] = L.b.out;
-  world.free && world.free();
   return { frames: F + 1, bodies: out, contacts };
+  } finally { try { world.free && world.free(); } catch { /* already gone */ } }
+}
+/** The whole run at once (the blocking form; used by tests and by the server-side runner). */
+export function simulate(R, cfg) { const g = simulateSteps(R, cfg); let r; while (!(r = g.next()).done); return r.value; }
+/**
+ * The same run in time slices: after about `sliceMs` of work it gives the screen back (a macrotask turn), reports progress, and checks `cancelled()`.
+ * Rejects with an Error whose name is 'Cancelled' when stopped.
+ */
+export async function simulateAsync(R, cfg, { sliceMs = 40, onProgress = () => {}, cancelled = () => false, tick = () => new Promise((r) => setTimeout(r, 0)), now = () => Date.now() } = {}) {
+  const g = simulateSteps(R, cfg); let last = now();
+  try {
+    for (;;) {
+      const r = g.next(); if (r.done) return r.value;
+      if (cancelled()) throw Object.assign(new Error('Physics cancelled.'), { name: 'Cancelled' });
+      if (now() - last >= sliceMs) { onProgress(r.value); await tick(); last = now(); if (cancelled()) throw Object.assign(new Error('Physics cancelled.'), { name: 'Cancelled' }); }
+    }
+  } finally { g.return(); }
 }
 export const _qmul = qmul; export const _qrot = qrot;

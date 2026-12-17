@@ -1,0 +1,9 @@
+{
+  "name": "fbx-animator-physics-runner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Runs a physics job (the same simulate() the app runs) on a GitHub Actions runner with Rapier in Node",
+  "scripts": { "test": "node --test ../android/app/src/main/assets/www/test/physremote.test.mjs" },
+  "dependencies": { "@dimforge/rapier3d-compat": "0.14.0" }
+}
